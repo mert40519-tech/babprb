@@ -71,16 +71,56 @@ COINS: Dict[str, str] = {
     "TRX":        "TRX",
     "ETH":        "ETH",
 }
-COIN_EMOJI = {"USDT_TRC20": "💎", "USDT": "💎", "TRX": "⚡", "ETH": "🔷", "BTC": "₿"}
-PICK_COINS = ["USDT_TRC20", "TRX", "ETH"]
-
-STATUS_EMOJI = {"confirmed": "🔐", "released": "💸", "cancelled": "❌", "disputed": "⚠️"}
-PLUS_TYPES = ("deposit", "receive", "escrow_out", "escrow_refund", "withdraw_refund", "collateral_refund")
-TX_EMOJI = {
-    "deposit": "📥", "withdraw": "📤", "send": "➡️", "receive": "⬅️",
-    "escrow_in": "🔐", "escrow_out": "💸", "escrow_refund": "↩️", "escrow_fee": "💸",
-    "withdraw_hold": "⏳", "withdraw_refund": "↩️", "collateral": "🛡", "collateral_refund": "↩️",
+# Kendi custom_emoji_id değerlerinle doldur:
+CUSTOM_EMOJI_IDS: Dict[str, str] = {
+    "diamond": "5427168083074628963",   # 💎
+    "bolt":    "5456140674028019486",   # ⚡
+    "blue_di": "5312536423851630001",   # 🔷
+    "wallet":  "5409048419211682843",   # 💼
+    "check":   "5237699328843200968",   # ✅
+    "cross":   "5210952531676504517",   # ❌
+    "warn":    "5447644880824181073",   # ⚠️
+    "clock":   "5386367538735104399",   # ⏳
+    "shield":  "5251203410396458957",   # 🛡
+    "money":   "5233326571099534068",   # 💰
 }
+
+FALLBACK_EMOJI: Dict[str, str] = {
+    "diamond": "💎",
+    "bolt":    "⚡",
+    "blue_di": "🔷",
+    "wallet":  "💼",
+    "check":   "✅",
+    "cross":   "❌",
+    "warn":    "⚠️",
+    "clock":   "⏳",
+    "shield":  "🛡",
+    "money":   "💰",
+}
+
+def em(key: str) -> str:
+    """Özel emoji varsa <tg-emoji> HTML etiketi, yoksa normal emoji döndürür."""
+    fb = FALLBACK_EMOJI.get(key, "✨")
+    eid = CUSTOM_EMOJI_IDS.get(key, "").strip()
+    if eid:
+        return f'<tg-emoji emoji-id="{eid}">{fb}</tg-emoji>'
+    return fb
+
+COIN_EMOJI = {
+    "USDT_TRC20": em("diamond"),
+    "USDT":       em("diamond"),
+    "TRX":        em("bolt"),
+    "ETH":        em("blue_di"),
+    "BTC":        em("money"),
+}
+
+STATUS_EMOJI = {
+    "confirmed": em("clock"),
+    "released":  em("check"),
+    "cancelled": em("cross"),
+    "disputed":  em("warn"),
+}
+
 
 def normalize_coin(c: str) -> str:
     c = c.upper()
