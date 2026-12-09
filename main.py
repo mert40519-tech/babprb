@@ -53,7 +53,7 @@ from aiogram.types import (
 # ═══════════════════════════════════════════════════════════
 #  YAPILANDIRMA  (mevcut ayarlar aynen korundu)
 # ═══════════════════════════════════════════════════════════
-BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9006653829:AAGgOZ4mMJ4ilvEK3B3LkhClN9DITteOQbs")
+BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9111589077:AAFPBHTBtU0YMRMFuF6_gsKLQqk32UhY3vI")
 ADMIN_IDS     = [int(x) for x in os.getenv("ADMIN_IDS", "9115945151").split(",") if x.strip()]
 DB_PATH       = os.getenv("DB_PATH",        "escrow.db")
 FEE_PERCENT   = float(os.getenv("FEE_PERCENT",    "4.0"))
