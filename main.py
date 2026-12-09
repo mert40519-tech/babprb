@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Ahbap Wallet — Escrow + Wallet Bot v6.0
-pip install aiogram==3.7.0 aiosqlite aiohttp tronpy eth-account web3
+Ahbap Wallet — Escrow + Wallet Bot v6.1
+pip install -U aiogram aiosqlite aiohttp tronpy eth-account web3
+
+v6.1: Özel emoji sistemi
+  • Emoji ID'leri admin panelinden (👑 Admin Panel → 😀 Emojiler) değiştirilir.
+  • Admin Premium emoji gönderir, bot ID'yi otomatik okuyup kaydeder.
+  • Mesajlardaki düz emojiler (💎 ⚡ 🔷 💼 ✅ ❌ ⚠️ ⏳ 🛡 💰) otomatik özel emojiye çevrilir.
+  • Butonlardaki baştaki emoji, buton ikonuna (icon_custom_emoji_id) çevrilir.
+  • Telegram reddederse otomatik olarak normal emojiye döner (bot bozulmaz).
 """
 
 import asyncio
@@ -21,10 +28,21 @@ import aiohttp
 import aiosqlite
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.methods import (
+    EditMessageCaption,
+    EditMessageReplyMarkup,
+    EditMessageText,
+    SendAnimation,
+    SendDocument,
+    SendMessage,
+    SendPhoto,
+    SendVideo,
+)
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -35,7 +53,7 @@ from aiogram.types import (
 # ═══════════════════════════════════════════════════════════
 #  YAPILANDIRMA  (mevcut ayarlar aynen korundu)
 # ═══════════════════════════════════════════════════════════
-BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9006653829:AAGgOZ4mMJ4ilvEK3B3LkhClN9DITteOQbs")
+BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9111589077:AAFPBHTBtU0YMRMFuF6_gsKLQqk32UhY3vI")
 ADMIN_IDS     = [int(x) for x in os.getenv("ADMIN_IDS", "9115945151").split(",") if x.strip()]
 DB_PATH       = os.getenv("DB_PATH",        "escrow.db")
 FEE_PERCENT   = float(os.getenv("FEE_PERCENT",    "4.0"))
@@ -71,7 +89,9 @@ COINS: Dict[str, str] = {
     "TRX":        "TRX",
     "ETH":        "ETH",
 }
-# Kendi custom_emoji_id değerlerinle doldur:
+PICK_COINS = ("USDT_TRC20", "TRX", "ETH")
+
+# Kendi custom_emoji_id değerlerinle doldur (admin panelinden de değiştirilebilir):
 CUSTOM_EMOJI_IDS: Dict[str, str] = {
     "diamond": "5427168083074628963",   # 💎
     "bolt":    "5456140674028019486",   # ⚡
@@ -98,28 +118,168 @@ FALLBACK_EMOJI: Dict[str, str] = {
     "money":   "💰",
 }
 
+# ═══════════════════════════════════════════════════════════
+#  ÖZEL EMOJİ SİSTEMİ
+# ═══════════════════════════════════════════════════════════
+EMOJI_KEYS = list(FALLBACK_EMOJI.keys())
+EMOJI_LABELS = {
+    "diamond": "USDT", "bolt": "TRX", "blue_di": "ETH", "wallet": "Cüzdan",
+    "check": "Onay ✔", "cross": "Hata / İptal", "warn": "Uyarı", "clock": "Bekleme",
+    "shield": "Teminat / Güvenlik", "money": "Para",
+}
+# Çalışma anında geçerli ID'ler (kod değerleri + admin panelinden kaydedilenler)
+EMOJI_IDS: Dict[str, str] = dict(CUSTOM_EMOJI_IDS)
+ICONS_ON: bool = True   # butonlarda icon_custom_emoji_id kullan
+
+# Düz emoji → anahtar (⚠ varyasyon seçicisiz yazılır, regex \ufe0f'yi yutar)
+PLAIN_TO_KEY: Dict[str, str] = {
+    "💎": "diamond", "⚡": "bolt", "🔷": "blue_di", "💼": "wallet", "✅": "check",
+    "❌": "cross", "⚠": "warn", "⏳": "clock", "🛡": "shield", "💰": "money",
+}
+_EMO_ALT = "|".join(re.escape(k) for k in PLAIN_TO_KEY)
+_EMO_RE = re.compile("(" + _EMO_ALT + r")\ufe0f?")
+_BTN_START_RE = re.compile("(" + _EMO_ALT + r")\ufe0f?\s*")
+_TG_EMOJI_RE = re.compile(r"(<tg-emoji.*?</tg-emoji>)", re.S)
+
+
 def em(key: str) -> str:
     """Özel emoji varsa <tg-emoji> HTML etiketi, yoksa normal emoji döndürür."""
     fb = FALLBACK_EMOJI.get(key, "✨")
-    eid = CUSTOM_EMOJI_IDS.get(key, "").strip()
+    eid = (EMOJI_IDS.get(key) or "").strip()
     if eid:
         return f'<tg-emoji emoji-id="{eid}">{fb}</tg-emoji>'
     return fb
 
-COIN_EMOJI = {
-    "USDT_TRC20": em("diamond"),
-    "USDT":       em("diamond"),
-    "TRX":        em("bolt"),
-    "ETH":        em("blue_di"),
-    "BTC":        em("money"),
+
+class _LazyEmoji:
+    """COIN_EMOJI.get(...) çağrıları her seferinde güncel emoji ID'sini kullansın diye."""
+    def __init__(self, mapping: Dict[str, str]):
+        self._m = mapping
+
+    def get(self, k, default: str = "") -> str:
+        key = self._m.get(k)
+        return em(key) if key else default
+
+
+COIN_EMOJI = _LazyEmoji({
+    "USDT_TRC20": "diamond",
+    "USDT":       "diamond",
+    "TRX":        "bolt",
+    "ETH":        "blue_di",
+    "BTC":        "money",
+})
+# Buton metinlerinde HTML kullanılamaz → düz emoji (middleware bunu ikona çevirir)
+COIN_BTN = {"USDT_TRC20": "💎", "USDT": "💎", "TRX": "⚡", "ETH": "🔷", "BTC": "💰"}
+
+STATUS_EMOJI = _LazyEmoji({
+    "confirmed": "clock",
+    "released":  "check",
+    "cancelled": "cross",
+    "disputed":  "warn",
+})
+
+PLUS_TYPES = {"deposit", "receive", "escrow_out", "withdraw_refund", "escrow_refund", "collateral_refund"}
+TX_EMOJI = {
+    "deposit": "📥", "withdraw": "📤", "withdraw_hold": "⏳", "withdraw_refund": "↩️",
+    "send": "➡️", "receive": "⬅️", "escrow_in": "🤝", "escrow_out": "🤝",
+    "escrow_fee": "💸", "escrow_refund": "↩️", "collateral": "🛡", "collateral_refund": "↩️",
+    "sweep": "🔄",
 }
 
-STATUS_EMOJI = {
-    "confirmed": em("clock"),
-    "released":  em("check"),
-    "cancelled": em("cross"),
-    "disputed":  em("warn"),
-}
+
+def _emo_sub(m: "re.Match") -> str:
+    key = PLAIN_TO_KEY[m.group(1)]
+    eid = (EMOJI_IDS.get(key) or "").strip()
+    if not eid:
+        return m.group(0)
+    return f'<tg-emoji emoji-id="{eid}">{FALLBACK_EMOJI[key]}</tg-emoji>'
+
+
+def emojify_text(text: str) -> str:
+    """Metindeki düz emojileri <tg-emoji> etiketine çevirir (mevcut etiketlere dokunmaz)."""
+    parts = _TG_EMOJI_RE.split(text)
+    for i in range(0, len(parts), 2):
+        parts[i] = _EMO_RE.sub(_emo_sub, parts[i])
+    return "".join(parts)
+
+
+def emojify_markup(rm: InlineKeyboardMarkup) -> Optional[InlineKeyboardMarkup]:
+    """Buton metninin başındaki emojiyi icon_custom_emoji_id'ye çevirir. Değişiklik yoksa None."""
+    try:
+        changed, rows = False, []
+        for row in rm.inline_keyboard:
+            new_row = []
+            for b in row:
+                m = _BTN_START_RE.match(b.text or "")
+                eid = (EMOJI_IDS.get(PLAIN_TO_KEY[m.group(1)]) or "").strip() if m else ""
+                rest = b.text[m.end():] if m else ""
+                if m and eid and rest.strip():
+                    data = b.model_dump(exclude_none=True)
+                    data["text"] = rest
+                    data["icon_custom_emoji_id"] = eid
+                    new_row.append(InlineKeyboardButton(**data))
+                    changed = True
+                else:
+                    new_row.append(b)
+            rows.append(new_row)
+        return InlineKeyboardMarkup(inline_keyboard=rows) if changed else None
+    except Exception as e:
+        log.warning("Buton ikonu dönüştürülemedi: %s", e)
+        return None
+
+
+_EMOJI_METHODS = (SendMessage, EditMessageText, SendAnimation, SendVideo, SendPhoto,
+                  SendDocument, EditMessageCaption, EditMessageReplyMarkup)
+
+
+def _transform_method(method):
+    if not isinstance(method, _EMOJI_METHODS):
+        return method
+    upd = {}
+    pm = getattr(method, "parse_mode", None)
+    html_ok = not (isinstance(pm, str) and pm.upper() != "HTML")
+    if html_ok:
+        for field, ent in (("text", "entities"), ("caption", "caption_entities")):
+            val = getattr(method, field, None)
+            if isinstance(val, str) and val and not getattr(method, ent, None):
+                new = emojify_text(val)
+                if new != val:
+                    upd[field] = new
+    rm = getattr(method, "reply_markup", None)
+    if ICONS_ON and isinstance(rm, InlineKeyboardMarkup):
+        new_rm = emojify_markup(rm)
+        if new_rm is not None:
+            upd["reply_markup"] = new_rm
+    return method.model_copy(update=upd) if upd else method
+
+
+async def emoji_request_mw(make_request, bot, method):
+    """Tüm giden isteklerde özel emojiyi uygular; Telegram reddederse düz emojiyle tekrar dener."""
+    try:
+        new = _transform_method(method)
+    except Exception as e:
+        log.warning("Emoji dönüşümü atlandı: %s", e)
+        new = method
+    if new is not method:
+        try:
+            return await make_request(bot, new)
+        except TelegramBadRequest as e:
+            if "not modified" in str(e).lower():
+                raise
+            log.warning("Özel emoji reddedildi, düz emojiyle tekrar deneniyor: %s", e)
+    return await make_request(bot, method)
+
+
+async def load_emojis() -> None:
+    """Kod değerlerini + admin panelinden kaydedilen ID'leri belleğe yükler."""
+    global ICONS_ON
+    EMOJI_IDS.clear()
+    EMOJI_IDS.update(CUSTOM_EMOJI_IDS)
+    saved = await cfg_get("custom_emojis", {})
+    if isinstance(saved, dict):
+        EMOJI_IDS.update({k: str(v).strip() for k, v in saved.items()
+                          if k in FALLBACK_EMOJI and str(v).strip()})
+    ICONS_ON = bool(await cfg_get("btn_icons", True))
 
 
 def normalize_coin(c: str) -> str:
@@ -578,6 +738,7 @@ class AdminFSM(StatesGroup):
     send_to = State(); send_amt = State(); broadcast = State()
     add_bal_uid = State(); add_bal_coin = State(); add_bal_amt = State()
     gif = State(); set_value = State()
+    emoji = State(); emoji_bulk = State()
 
 user_r  = Router()
 admin_r = Router()
@@ -795,7 +956,7 @@ async def wd_start(call: CallbackQuery, state: FSMContext) -> None:
                         ikb([("📥 Yatır", "dep")], home=True))
         await call.answer(); return
     await state.set_state(WithdrawFSM.coin)
-    btns = [(f"{COIN_EMOJI.get(c, '💰')} {coin_display(c)} ({num(v)})", f"wd_coin:{c}") for c, v in bals.items()]
+    btns = [(f"{COIN_BTN.get(c, '💰')} {coin_display(c)} ({num(v)})", f"wd_coin:{c}") for c, v in bals.items()]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     await safe_edit(
         call,
@@ -1063,6 +1224,11 @@ async def refund_deal(deal_id: int, from_status=("confirmed",), note: str = "İp
     await log_wallet_tx(d["buyer_id"], "escrow_refund", d["coin"], d["amount"], note=f"{note} #{d['code']}")
     return d
 
+TIC_USAGE = (
+    "❌ <b>Hatalı kullanım!</b>\n\n<code>/tic [miktar] [coin] @kullanici [açıklama]</code>\n"
+    "Desteklenen coinler: USDT, TRX, ETH\n\n<i>Örnek: /tic 24 USDT @kullanici sanal kart</i>"
+)
+
 @user_r.message(Command("tic"))
 async def cmd_tic(msg: Message, bot: Bot) -> None:
     if not await in_official_group(msg):
@@ -1128,11 +1294,6 @@ async def cmd_tic(msg: Message, bot: Bot) -> None:
     except Exception:
         pass
     log.info("Escrow #%s: buyer=%s seller=%s %s %s", code, uid, seller_id, amount, coin)
-
-TIC_USAGE = (
-    "❌ <b>Hatalı kullanım!</b>\n\n<code>/tic [miktar] [coin] @kullanici [açıklama]</code>\n"
-    "Desteklenen coinler: USDT, TRX, ETH\n\n<i>Örnek: /tic 24 USDT @kullanici sanal kart</i>"
-)
 
 @user_r.message(Command("ticaret"))
 async def cmd_ticaret(msg: Message, command: CommandObject, bot: Bot) -> None:
@@ -1405,6 +1566,7 @@ def admin_kb() -> InlineKeyboardMarkup:
         [("➕ Bakiye Yükle", "adm:add_bal"),  ("💸 Fon Gönder", "adm:send")],
         [("📢 Duyuru", "adm:broadcast"),      ("📈 İstatistik", "adm:stats")],
         [("🎞 GIF Ayarla", "adm:gif"),        ("⚙️ Ayarlar", "adm:settings")],
+        [("😀 Emojiler", "adm:emojis")],
         home=True,
     )
 
@@ -1457,13 +1619,58 @@ async def settings_content() -> Tuple[str, InlineKeyboardMarkup]:
     )
     return txt, kb
 
+# ── Emoji paneli ──
+async def emoji_panel() -> Tuple[str, InlineKeyboardMarkup]:
+    saved = await cfg_get("custom_emojis", {})
+    saved = saved if isinstance(saved, dict) else {}
+    lines = []
+    for k in EMOJI_KEYS:
+        src = "panel" if saved.get(k) else "kod"
+        lines.append(f"{FALLBACK_EMOJI[k]} <b>{k}</b> — {EMOJI_LABELS[k]}\n    <code>{EMOJI_IDS.get(k) or '-'}</code> <i>({src})</i>")
+    txt = (
+        "😀 <b>Özel Emoji Ayarları</b>\n\n" + "\n".join(lines) +
+        "\n\n👇 Değiştirmek istediğiniz emojiye dokunun, sonra yeni <b>Premium emojiyi</b> bu sohbete gönderin. "
+        "Bot ID'yi kendisi okur.\n"
+        f"🔘 Buton ikonları: <b>{'açık' if ICONS_ON else 'kapalı'}</b>"
+    )
+    btns = [(f"{FALLBACK_EMOJI[k]} {k}", f"adm_emo:{k}") for k in EMOJI_KEYS]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows += [
+        [("📦 Toplu Ayarla", "adm_emo_bulk")],
+        [(f"🔘 Buton ikonları: {'kapat' if ICONS_ON else 'aç'}", "adm_emo_icons")],
+        [("♻️ Koddaki ID'lere Dön", "adm_emo_reset")],
+        [("⬅️ Admin Panel", "adm:home")],
+    ]
+    return txt, ikb(*rows)
+
+def _custom_ids_from(msg: Message) -> List[str]:
+    ents = sorted((e for e in (msg.entities or []) if e.type == "custom_emoji" and e.custom_emoji_id),
+                  key=lambda e: e.offset)
+    return [e.custom_emoji_id for e in ents]
+
+async def _save_emojis(updates: Dict[str, Optional[str]]) -> None:
+    saved = await cfg_get("custom_emojis", {})
+    saved = dict(saved) if isinstance(saved, dict) else {}
+    for k, v in updates.items():
+        if v:
+            saved[k] = v
+        else:
+            saved.pop(k, None)
+    await cfg_set("custom_emojis", saved)
+    await load_emojis()
+
 @admin_r.callback_query(F.data.startswith("adm:"))
 async def admin_cb(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if not is_admin(call.from_user.id):
         await call.answer("🚫", show_alert=True); return
     action = call.data.split(":")[1]
 
-    if action == "settings":
+    if action == "emojis":
+        await state.clear()
+        t, k = await emoji_panel()
+        await safe_edit(call, t, k)
+
+    elif action == "settings":
         t, k = await settings_content()
         await safe_edit(call, t, k)
 
@@ -1557,6 +1764,91 @@ async def admin_cb(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         await call.message.answer("➕ <b>Bakiye Yükle</b>\n\nKullanıcının <b>Telegram ID</b>'sini veya <b>@kullanıcıadı</b>'nı girin:")
 
     await call.answer()
+
+# ── Emoji ayar handler'ları ──
+@admin_r.callback_query(F.data.startswith("adm_emo:"))
+async def adm_emo_pick(call: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    key = call.data.split(":")[1]
+    if key not in FALLBACK_EMOJI:
+        await call.answer("Geçersiz anahtar", show_alert=True); return
+    await state.set_state(AdminFSM.emoji)
+    await state.update_data(key=key)
+    await call.message.answer(
+        f"😀 <b>{key}</b> ({EMOJI_LABELS[key]}) için yeni emojiyi gönderin.\n\n"
+        "• <b>Premium (özel) emoji</b> gönderin — bot ID'yi otomatik alır\n"
+        "• veya sadece ID (sayı) yazın\n"
+        "• <code>sıfırla</code> → koddaki ID'ye döner\n"
+        "• <code>iptal</code> → vazgeç"
+    )
+    await call.answer()
+
+@admin_r.message(StateFilter(AdminFSM.emoji), F.text)
+async def adm_emo_value(msg: Message, state: FSMContext) -> None:
+    if not is_admin(msg.from_user.id): return
+    key = (await state.get_data()).get("key")
+    text = msg.text.strip()
+    low = text.lower()
+    if low == "iptal":
+        await state.clear(); await msg.answer("❌ İptal."); return
+    if low in ("sıfırla", "sifirla"):
+        new = None
+    else:
+        ids = _custom_ids_from(msg)
+        if ids:
+            new = ids[0]
+        elif re.fullmatch(r"\d{10,25}", text):
+            new = text
+        else:
+            await msg.answer("❌ Özel emoji bulunamadı. Bir <b>Premium emoji</b> gönderin veya ID yazın.\n<i>Vazgeçmek için: iptal</i>")
+            return
+    await _save_emojis({key: new})
+    await state.clear()
+    t, k = await emoji_panel()
+    await msg.answer(("♻️ Sıfırlandı." if new is None else f"✅ <b>{key}</b> kaydedildi: <code>{new}</code>") + "\n\n" + t, reply_markup=k)
+
+@admin_r.callback_query(F.data == "adm_emo_bulk")
+async def adm_emo_bulk(call: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    await state.set_state(AdminFSM.emoji_bulk)
+    order = "\n".join(f"{i}. {FALLBACK_EMOJI[k]} {k} — {EMOJI_LABELS[k]}" for i, k in enumerate(EMOJI_KEYS, 1))
+    await call.message.answer(
+        "📦 <b>Toplu Ayarla</b>\n\nTek mesajda, aşağıdaki <b>sırayla</b> Premium emojileri gönderin "
+        "(aralarında boşluk olabilir):\n\n" + order + "\n\n<i>Eksik gönderirseniz yalnızca baştan o kadarı güncellenir. Vazgeçmek için: iptal</i>"
+    )
+    await call.answer()
+
+@admin_r.message(StateFilter(AdminFSM.emoji_bulk), F.text)
+async def adm_emo_bulk_value(msg: Message, state: FSMContext) -> None:
+    if not is_admin(msg.from_user.id): return
+    if msg.text.strip().lower() == "iptal":
+        await state.clear(); await msg.answer("❌ İptal."); return
+    ids = _custom_ids_from(msg)
+    if not ids:
+        await msg.answer("❌ Özel emoji bulunamadı. Premium emojileri gönderin veya <b>iptal</b> yazın."); return
+    upd = {k: i for k, i in zip(EMOJI_KEYS, ids)}
+    await _save_emojis(upd)
+    await state.clear()
+    t, k = await emoji_panel()
+    await msg.answer(f"✅ <b>{len(upd)}</b> emoji kaydedildi.\n\n" + t, reply_markup=k)
+
+@admin_r.callback_query(F.data == "adm_emo_icons")
+async def adm_emo_icons(call: CallbackQuery) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    await cfg_set("btn_icons", not ICONS_ON)
+    await load_emojis()
+    t, k = await emoji_panel()
+    await safe_edit(call, t, k)
+    await call.answer("Buton ikonları: " + ("açık" if ICONS_ON else "kapalı"))
+
+@admin_r.callback_query(F.data == "adm_emo_reset")
+async def adm_emo_reset(call: CallbackQuery) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    await cfg_del("custom_emojis")
+    await load_emojis()
+    t, k = await emoji_panel()
+    await safe_edit(call, t, k)
+    await call.answer("♻️ Koddaki ID'lere dönüldü")
 
 # ── Ayar değiştirme ──
 SET_PROMPTS = {
@@ -1868,147 +2160,4 @@ async def adm_add_bal_amt(msg: Message, state: FSMContext, bot: Bot) -> None:
 @admin_r.message(Command("addbal"))
 async def cmd_addbal(msg: Message, bot: Bot) -> None:
     if not is_admin(msg.from_user.id):
-        await msg.answer("🚫 Yetkisiz!"); return
-    text = msg.text or ""
-    target_id, _, span = await resolve_target(msg, text)
-    amount = coin = None
-    for m in re.finditer(r"\S+", text):
-        if m.start() == 0 or (span and span[0] <= m.start() < span[1]):
-            continue
-        p = m.group()
-        if target_id is None and span is None:
-            try:
-                target_id = int(p); continue
-            except ValueError:
-                pass
-        if amount is None:
-            try:
-                amount = float(p.replace(",", ".")); continue
-            except ValueError:
-                pass
-        if coin is None and p.upper() in COINS:
-            coin = normalize_coin(p)
-    if not (target_id and amount and amount > 0 and coin):
-        await msg.answer("❌ <b>Hatalı kullanım!</b>\n\n<code>/addbal @kullanici miktar coin</code>\n"
-                         "<code>/addbal TelegramID miktar coin</code>\n<i>Örnek: /addbal @ahmet 50 USDT</i>")
-        return
-    await exe("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (target_id,))
-    await msg.answer(await _credit_by_admin(bot, msg.from_user.id, target_id, coin, amount))
-
-@admin_r.callback_query(F.data.startswith("adm_ban:"))
-async def adm_ban(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
-    uid = int(call.data.split(":")[1])
-    await exe("UPDATE users SET is_banned=1 WHERE user_id=?", (uid,))
-    try: await bot.send_message(uid, "🚫 Hesabınız yasaklandı.")
-    except Exception: pass
-    await call.answer(f"🚫 {uid} yasaklandı", show_alert=True)
-
-@admin_r.callback_query(F.data.startswith("adm_unban:"))
-async def adm_unban(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
-    uid = int(call.data.split(":")[1])
-    await exe("UPDATE users SET is_banned=0 WHERE user_id=?", (uid,))
-    try: await bot.send_message(uid, "✅ Yasağınız kaldırıldı.")
-    except Exception: pass
-    await call.answer(f"✅ {uid} yasak kaldırıldı", show_alert=True)
-
-# ═══════════════════════════════════════════════════════════
-#  DEPOSIT MONİTÖRÜ + SWEEP
-# ═══════════════════════════════════════════════════════════
-
-TRX_FEE_RESERVE = float(os.getenv("TRX_FEE_RESERVE", "2.0"))
-ETH_FEE_RESERVE = float(os.getenv("ETH_FEE_RESERVE", "0.002"))
-_sweeping: set = set()
-
-async def sweep_to_master(coin: str, addr: str, privkey: str, amount: float) -> Optional[str]:
-    c = normalize_coin(coin)
-    try:
-        if c == "TRX":
-            amt = amount - TRX_FEE_RESERVE
-            return await send_tron(addr, privkey, MASTER_TRX_ADDR, amt, "TRX") if amt > 0.001 else None
-        if c == "USDT_TRC20":
-            if amount <= 0.01: return None
-            if await chain_bal_trx(addr) < TRX_FEE_RESERVE:
-                log.info("Gas TRX gönderiliyor: %s", addr)
-                if not await send_tron(MASTER_TRX_ADDR, MASTER_TRX_KEY, addr, TRX_FEE_RESERVE, "TRX"):
-                    return None
-                await asyncio.sleep(5)
-            return await send_tron(addr, privkey, MASTER_TRX_ADDR, amount, "USDT_TRC20")
-        if c == "ETH":
-            amt = amount - ETH_FEE_RESERVE
-            return await send_eth(privkey, MASTER_ETH_ADDR, amt) if amt > 0.0001 else None
-    except Exception as e:
-        log.error("Sweep hatası %s %s: %s", coin, addr, e)
-    return None
-
-async def _do_sweep(bot: Bot, coin: str, addr: str, privkey: str, amount: float, dep_id: int) -> None:
-    try:
-        await asyncio.sleep(10)
-        tx = await sweep_to_master(coin, addr, privkey, amount)
-        if tx:
-            c = normalize_coin(coin)
-            left = {"TRX": TRX_FEE_RESERVE, "ETH": ETH_FEE_RESERVE}.get(c, 0.0)
-            await exe("UPDATE deposit_addr SET pending_bal=? WHERE id=?", (left, dep_id))
-            await exe("INSERT INTO wallet_tx(user_id,type,coin,amount,tx_hash,note) VALUES(?,?,?,?,?,?)",
-                      (0, "sweep", c, amount, tx, f"dep_id:{dep_id} → master"))
-            master = MASTER_ETH_ADDR if c == "ETH" else MASTER_TRX_ADDR
-            for aid in ADMIN_IDS:
-                try:
-                    await bot.send_message(aid, f"🔄 <b>Sweep Tamamlandı</b>\n💰 {num(amount)} {coin_display(coin)}\n"
-                                           f"📬 Master: <code>{master}</code>\n🔗 TX: <code>{tx}</code>")
-                except Exception: pass
-        else:
-            log.warning("Sweep başarısız: %s %s (miktar küçük veya gas yetersiz)", coin, addr)
-    finally:
-        _sweeping.discard(dep_id)
-
-async def deposit_monitor(bot: Bot) -> None:
-    log.info("Deposit monitörü başlatıldı")
-    while True:
-        try:
-            for a in await many("SELECT * FROM deposit_addr WHERE status='waiting' ORDER BY created_at DESC"):
-                if a["id"] in _sweeping:
-                    continue
-                try:
-                    bal = await chain_balance(a["coin"], a["address"])
-                    new_amount = bal - float(a["pending_bal"] or 0)
-                    if new_amount > 0.000001:
-                        await exe("UPDATE deposit_addr SET received=received+?, pending_bal=? WHERE id=?",
-                                  (new_amount, bal, a["id"]))
-                        total = await add_balance(a["user_id"], a["coin"], new_amount)
-                        await log_wallet_tx(a["user_id"], "deposit", a["coin"], new_amount)
-                        log.info("Deposit: user=%s +%s %s", a["user_id"], new_amount, a["coin"])
-                        try:
-                            await bot.send_message(
-                                a["user_id"],
-                                f"📥 <b>Bakiye Yüklendi!</b>\n\n💰 +{num(new_amount)} {coin_display(a['coin'])}\n"
-                                f"📊 Toplam bakiye: <b>{num(total)} {coin_display(a['coin'])}</b>",
-                                reply_markup=ikb([("💼 Cüzdan", "wallet")], home=True))
-                        except Exception: pass
-                        _sweeping.add(a["id"])
-                        asyncio.create_task(_do_sweep(bot, a["coin"], a["address"], a["privkey"], bal, a["id"]))
-                except Exception as e:
-                    log.warning("Deposit monitor hata: %s", e)
-        except Exception as e:
-            log.error("Deposit monitor kritik: %s", e)
-        await asyncio.sleep(MONITOR_SEC)
-
-# ═══════════════════════════════════════════════════════════
-#  MAIN
-# ═══════════════════════════════════════════════════════════
-
-async def main() -> None:
-    await db_init()
-    log.info("DB hazır: %s", DB_PATH)
-    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-    dp = Dispatcher(storage=MemoryStorage())
-    dp["bot"] = bot
-    dp.include_router(admin_r)
-    dp.include_router(user_r)
-    asyncio.create_task(deposit_monitor(bot))
-    log.info("%s Bot v6.0 | Admin: %s | Fee: %.1f%%", BRAND, ADMIN_IDS, FEE_PERCENT)
-    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-
-if __name__ == "__main__":
-    asyncio.run(main())
+        await msg.answer("🚫 Yetkisiz
