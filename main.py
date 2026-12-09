@@ -54,8 +54,8 @@ MASTER_BTC_ADDR = os.getenv("MASTER_BTC_ADDR", "")
 # ── Yeni ayarlar (hepsi admin panelinden de değiştirilebilir) ──
 BRAND             = "Ahbap Wallet"
 GROUP_ID_ENV      = int(os.getenv("GROUP_ID", "0"))                 # /tic ve /tlist grubu (veya grupta /grupayarla)
-COMMUNITY_LINK    = os.getenv("COMMUNITY_LINK", "")                 # Topluluk butonu linki
-CONTACT_ADMIN     = os.getenv("CONTACT_ADMIN", "AhpabDestek")       # "Adminle İletişime Geç" hedefi
+COMMUNITY_LINK    = os.getenv("COMMUNITY_LINK", "cezievi")                 # Topluluk butonu linki
+CONTACT_ADMIN     = os.getenv("CONTACT_ADMIN", "AhpabTRYDestek")       # "Adminle İletişime Geç" hedefi
 MIN_COLLATERAL_USD = float(os.getenv("MIN_COLLATERAL_USD", "1000"))
 # ═══════════════════════════════════════════════════════════
 
