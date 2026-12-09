@@ -53,7 +53,7 @@ from aiogram.types import (
 # ═══════════════════════════════════════════════════════════
 #  YAPILANDIRMA  (mevcut ayarlar aynen korundu)
 # ═══════════════════════════════════════════════════════════
-BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9111589077:AAFPBHTBtU0YMRMFuF6_gsKLQqk32UhY3vI")
+BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9006653829:AAGgOZ4mMJ4ilvEK3B3LkhClN9DITteOQbs")
 ADMIN_IDS     = [int(x) for x in os.getenv("ADMIN_IDS", "9115945151").split(",") if x.strip()]
 DB_PATH       = os.getenv("DB_PATH",        "escrow.db")
 FEE_PERCENT   = float(os.getenv("FEE_PERCENT",    "4.0"))
@@ -2160,4 +2160,149 @@ async def adm_add_bal_amt(msg: Message, state: FSMContext, bot: Bot) -> None:
 @admin_r.message(Command("addbal"))
 async def cmd_addbal(msg: Message, bot: Bot) -> None:
     if not is_admin(msg.from_user.id):
-        await msg.answer("🚫 Yetkisiz
+        await msg.answer("🚫 Yetkisiz!"); return
+      text = msg.text or ""
+    target_id, _, span = await resolve_target(msg, text)
+    amount = coin = None
+    for m in re.finditer(r"\S+", text):
+        if m.start() == 0 or (span and span[0] <= m.start() < span[1]):
+            continue
+        p = m.group()
+        if target_id is None and span is None:
+            try:
+                target_id = int(p); continue
+            except ValueError:
+                pass
+        if amount is None:
+            try:
+                amount = float(p.replace(",", ".")); continue
+            except ValueError:
+                pass
+        if coin is None and p.upper() in COINS:
+            coin = normalize_coin(p)
+    if not (target_id and amount and amount > 0 and coin):
+        await msg.answer("❌ <b>Hatalı kullanım!</b>\n\n<code>/addbal @kullanici miktar coin</code>\n"
+                         "<code>/addbal TelegramID miktar coin</code>\n<i>Örnek: /addbal @ahmet 50 USDT</i>")
+        return
+    await exe("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (target_id,))
+    await msg.answer(await _credit_by_admin(bot, msg.from_user.id, target_id, coin, amount))
+
+@admin_r.callback_query(F.data.startswith("adm_ban:"))
+async def adm_ban(call: CallbackQuery, bot: Bot) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    uid = int(call.data.split(":")[1])
+    await exe("UPDATE users SET is_banned=1 WHERE user_id=?", (uid,))
+    try: await bot.send_message(uid, "🚫 Hesabınız yasaklandı.")
+    except Exception: pass
+    await call.answer(f"🚫 {uid} yasaklandı", show_alert=True)
+
+@admin_r.callback_query(F.data.startswith("adm_unban:"))
+async def adm_unban(call: CallbackQuery, bot: Bot) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    uid = int(call.data.split(":")[1])
+    await exe("UPDATE users SET is_banned=0 WHERE user_id=?", (uid,))
+    try: await bot.send_message(uid, "✅ Yasağınız kaldırıldı.")
+    except Exception: pass
+    await call.answer(f"✅ {uid} yasak kaldırıldı", show_alert=True)
+
+# ═══════════════════════════════════════════════════════════
+#  DEPOSIT MONİTÖRÜ + SWEEP
+# ═══════════════════════════════════════════════════════════
+
+TRX_FEE_RESERVE = float(os.getenv("TRX_FEE_RESERVE", "2.0"))
+ETH_FEE_RESERVE = float(os.getenv("ETH_FEE_RESERVE", "0.002"))
+_sweeping: set = set()
+
+async def sweep_to_master(coin: str, addr: str, privkey: str, amount: float) -> Optional[str]:
+    c = normalize_coin(coin)
+    try:
+        if c == "TRX":
+            amt = amount - TRX_FEE_RESERVE
+            return await send_tron(addr, privkey, MASTER_TRX_ADDR, amt, "TRX") if amt > 0.001 else None
+        if c == "USDT_TRC20":
+            if amount <= 0.01: return None
+            if await chain_bal_trx(addr) < TRX_FEE_RESERVE:
+                log.info("Gas TRX gönderiliyor: %s", addr)
+                if not await send_tron(MASTER_TRX_ADDR, MASTER_TRX_KEY, addr, TRX_FEE_RESERVE, "TRX"):
+                    return None
+                await asyncio.sleep(5)
+            return await send_tron(addr, privkey, MASTER_TRX_ADDR, amount, "USDT_TRC20")
+        if c == "ETH":
+            amt = amount - ETH_FEE_RESERVE
+            return await send_eth(privkey, MASTER_ETH_ADDR, amt) if amt > 0.0001 else None
+    except Exception as e:
+        log.error("Sweep hatası %s %s: %s", coin, addr, e)
+    return None
+
+async def _do_sweep(bot: Bot, coin: str, addr: str, privkey: str, amount: float, dep_id: int) -> None:
+    try:
+        await asyncio.sleep(10)
+        tx = await sweep_to_master(coin, addr, privkey, amount)
+        if tx:
+            c = normalize_coin(coin)
+            left = {"TRX": TRX_FEE_RESERVE, "ETH": ETH_FEE_RESERVE}.get(c, 0.0)
+            await exe("UPDATE deposit_addr SET pending_bal=? WHERE id=?", (left, dep_id))
+            await exe("INSERT INTO wallet_tx(user_id,type,coin,amount,tx_hash,note) VALUES(?,?,?,?,?,?)",
+                      (0, "sweep", c, amount, tx, f"dep_id:{dep_id} → master"))
+            master = MASTER_ETH_ADDR if c == "ETH" else MASTER_TRX_ADDR
+            for aid in ADMIN_IDS:
+                try:
+                    await bot.send_message(aid, f"🔄 <b>Sweep Tamamlandı</b>\n💰 {num(amount)} {coin_display(coin)}\n"
+                                           f"📬 Master: <code>{master}</code>\n🔗 TX: <code>{tx}</code>")
+                except Exception: pass
+        else:
+            log.warning("Sweep başarısız: %s %s (miktar küçük veya gas yetersiz)", coin, addr)
+    finally:
+        _sweeping.discard(dep_id)
+
+async def deposit_monitor(bot: Bot) -> None:
+    log.info("Deposit monitörü başlatıldı")
+    while True:
+        try:
+            for a in await many("SELECT * FROM deposit_addr WHERE status='waiting' ORDER BY created_at DESC"):
+                if a["id"] in _sweeping:
+                    continue
+                try:
+                    bal = await chain_balance(a["coin"], a["address"])
+                    new_amount = bal - float(a["pending_bal"] or 0)
+                    if new_amount > 0.000001:
+                        await exe("UPDATE deposit_addr SET received=received+?, pending_bal=? WHERE id=?",
+                                  (new_amount, bal, a["id"]))
+                        total = await add_balance(a["user_id"], a["coin"], new_amount)
+                        await log_wallet_tx(a["user_id"], "deposit", a["coin"], new_amount)
+                        log.info("Deposit: user=%s +%s %s", a["user_id"], new_amount, a["coin"])
+                        try:
+                            await bot.send_message(
+                                a["user_id"],
+                                f"📥 <b>Bakiye Yüklendi!</b>\n\n💰 +{num(new_amount)} {coin_display(a['coin'])}\n"
+                                f"📊 Toplam bakiye: <b>{num(total)} {coin_display(a['coin'])}</b>",
+                                reply_markup=ikb([("💼 Cüzdan", "wallet")], home=True))
+                        except Exception: pass
+                        _sweeping.add(a["id"])
+                        asyncio.create_task(_do_sweep(bot, a["coin"], a["address"], a["privkey"], bal, a["id"]))
+                except Exception as e:
+                    log.warning("Deposit monitor hata: %s", e)
+        except Exception as e:
+            log.error("Deposit monitor kritik: %s", e)
+        await asyncio.sleep(MONITOR_SEC)
+
+# ═══════════════════════════════════════════════════════════
+#  MAIN
+# ═══════════════════════════════════════════════════════════
+
+async def main() -> None:
+    await db_init()
+    log.info("DB hazır: %s", DB_PATH)
+    await load_emojis()
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+    bot.session.middleware(emoji_request_mw)          # özel emoji / buton ikonu katmanı
+    dp = Dispatcher(storage=MemoryStorage())
+    dp["bot"] = bot
+    dp.include_router(admin_r)
+    dp.include_router(user_r)
+    asyncio.create_task(deposit_monitor(bot))
+    log.info("%s Bot v6.1 | Admin: %s | Fee: %.1f%%", BRAND, ADMIN_IDS, FEE_PERCENT)
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+if __name__ == "__main__":
+    asyncio.run(main())
