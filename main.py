@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Escrow + Wallet Bot v5.0
+Ahbap Wallet — Escrow + Wallet Bot v6.0
 pip install aiogram==3.7.0 aiosqlite aiohttp tronpy eth-account web3
 """
 
 import asyncio
-import hashlib
+import html
 import json
 import logging
 import os
+import random
+import re
 import secrets
+import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 import aiohttp
 import aiosqlite
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -30,7 +33,7 @@ from aiogram.types import (
 )
 
 # ═══════════════════════════════════════════════════════════
-#  YAPILANDIRMA
+#  YAPILANDIRMA  (mevcut ayarlar aynen korundu)
 # ═══════════════════════════════════════════════════════════
 BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9006653829:AAGgOZ4mMJ4ilvEK3B3LkhClN9DITteOQbs")
 ADMIN_IDS     = [int(x) for x in os.getenv("ADMIN_IDS", "9150242044").split(",") if x.strip()]
@@ -47,41 +50,51 @@ MASTER_TRX_KEY  = os.getenv("MASTER_TRX_KEY",  "2a7de4ef6d80a393d7b16384b90bcdb3
 MASTER_ETH_ADDR = os.getenv("MASTER_ETH_ADDR", "0xdc1949e9E6dBEDEd4Ccb03E92007B302638F6278")
 MASTER_ETH_KEY  = os.getenv("MASTER_ETH_KEY",  "60a86f6f474b3f0743d4bfaa4591e9e55e8cb14f57a2d78ab42a93c8660dea39")
 MASTER_BTC_ADDR = os.getenv("MASTER_BTC_ADDR", "")
+
+# ── Yeni ayarlar (hepsi admin panelinden de değiştirilebilir) ──
+BRAND             = "Ahbap Wallet"
+GROUP_ID_ENV      = int(os.getenv("GROUP_ID", "0"))                 # /tic ve /tlist grubu (veya grupta /grupayarla)
+COMMUNITY_LINK    = os.getenv("COMMUNITY_LINK", "")                 # Topluluk butonu linki
+CONTACT_ADMIN     = os.getenv("CONTACT_ADMIN", "AhpabDestek")       # "Adminle İletişime Geç" hedefi
+MIN_COLLATERAL_USD = float(os.getenv("MIN_COLLATERAL_USD", "1000"))
 # ═══════════════════════════════════════════════════════════
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s — %(message)s")
-log = logging.getLogger("escrow")
+log = logging.getLogger("ahbap")
 
 USDT_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
 
+# BTC: güvenli adres üretimi olmadığı için kaldırıldı (sahte adrese yatan fon kaybolur).
 COINS: Dict[str, str] = {
     "USDT_TRC20": "USDT (TRC20)",
     "USDT":       "USDT (TRC20)",
     "TRX":        "TRX",
     "ETH":        "ETH",
-    "BTC":        "BTC",
 }
+COIN_EMOJI = {"USDT_TRC20": "💎", "USDT": "💎", "TRX": "⚡", "ETH": "🔷", "BTC": "₿"}
+PICK_COINS = ["USDT_TRC20", "TRX", "ETH"]
 
-COIN_EMOJI = {
-    "USDT_TRC20": "💎",
-    "USDT":       "💎",
-    "TRX":        "⚡",
-    "ETH":        "🔷",
-    "BTC":        "₿",
+STATUS_EMOJI = {"confirmed": "🔐", "released": "💸", "cancelled": "❌", "disputed": "⚠️"}
+PLUS_TYPES = ("deposit", "receive", "escrow_out", "escrow_refund", "withdraw_refund", "collateral_refund")
+TX_EMOJI = {
+    "deposit": "📥", "withdraw": "📤", "send": "➡️", "receive": "⬅️",
+    "escrow_in": "🔐", "escrow_out": "💸", "escrow_refund": "↩️", "escrow_fee": "💸",
+    "withdraw_hold": "⏳", "withdraw_refund": "↩️", "collateral": "🛡", "collateral_refund": "↩️",
 }
 
 def normalize_coin(c: str) -> str:
     c = c.upper()
-    if c == "USDT": return "USDT_TRC20"
-    return c
+    return "USDT_TRC20" if c == "USDT" else c
 
-STATUS_EMOJI = {
-    "payment_pending": "💳",
-    "confirmed":       "🔐",
-    "released":        "💸",
-    "cancelled":       "❌",
-    "disputed":        "⚠️",
-}
+def coin_display(coin: str) -> str:
+    c = normalize_coin(coin)
+    return "USDT" if c == "USDT_TRC20" else c
+
+def num(v: float) -> str:
+    s = f"{v:.6f}".rstrip("0").rstrip(".")
+    return s or "0"
+
+esc = html.escape
 
 # ═══════════════════════════════════════════════════════════
 #  VERİTABANI
@@ -92,74 +105,77 @@ async def db_init() -> None:
         await db.executescript("""
         PRAGMA journal_mode=WAL;
 
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY, value TEXT
-        );
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
         CREATE TABLE IF NOT EXISTS users (
             user_id    INTEGER PRIMARY KEY,
             username   TEXT DEFAULT '',
             full_name  TEXT DEFAULT '',
             is_banned  INTEGER DEFAULT 0,
+            verified   INTEGER DEFAULT 0,
+            sec_code   TEXT DEFAULT '',
             created_at TEXT DEFAULT (datetime('now'))
         );
 
         CREATE TABLE IF NOT EXISTS balances (
-            user_id INTEGER,
-            coin    TEXT,
-            amount  REAL DEFAULT 0,
+            user_id INTEGER, coin TEXT, amount REAL DEFAULT 0,
             PRIMARY KEY (user_id, coin)
         );
 
         CREATE TABLE IF NOT EXISTS deposit_addr (
-            id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id    INTEGER,
-            coin       TEXT,
-            address    TEXT UNIQUE,
-            privkey    TEXT,
-            expected   REAL DEFAULT 0,
-            received   REAL DEFAULT 0,
-            status     TEXT DEFAULT 'waiting',
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, coin TEXT, address TEXT UNIQUE, privkey TEXT,
+            expected REAL DEFAULT 0, received REAL DEFAULT 0, pending_bal REAL DEFAULT 0,
+            status TEXT DEFAULT 'waiting',
             created_at TEXT DEFAULT (datetime('now'))
         );
 
         CREATE TABLE IF NOT EXISTS wallet_tx (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id     INTEGER,
-            type        TEXT,
-            coin        TEXT,
-            amount      REAL,
-            fee         REAL DEFAULT 0,
-            counterpart INTEGER,
-            tx_hash     TEXT,
-            note        TEXT,
-            created_at  TEXT DEFAULT (datetime('now'))
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, type TEXT, coin TEXT, amount REAL, fee REAL DEFAULT 0,
+            counterpart INTEGER, tx_hash TEXT, note TEXT,
+            created_at TEXT DEFAULT (datetime('now'))
         );
 
         CREATE TABLE IF NOT EXISTS deals (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
-            code            TEXT UNIQUE,
-            buyer_id        INTEGER,
-            seller_id       INTEGER,
-            creator_id      INTEGER,
-            amount          REAL,
-            coin            TEXT,
-            description     TEXT,
-            status          TEXT DEFAULT 'confirmed',
-            admin_deadline  TEXT,
-            chat_id         INTEGER DEFAULT 0,
-            created_at      TEXT DEFAULT (datetime('now'))
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT UNIQUE, buyer_id INTEGER, seller_id INTEGER, creator_id INTEGER,
+            amount REAL, coin TEXT, description TEXT,
+            status TEXT DEFAULT 'confirmed', admin_deadline TEXT, chat_id INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT (datetime('now'))
         );
 
         CREATE TABLE IF NOT EXISTS txlog (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            deal_id      INTEGER, type TEXT,
-            amount REAL, coin TEXT,
-            from_uid     INTEGER, to_uid INTEGER,
-            tx_hash TEXT, note TEXT,
-            created_at   TEXT DEFAULT (datetime('now'))
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            deal_id INTEGER, type TEXT, amount REAL, coin TEXT,
+            from_uid INTEGER, to_uid INTEGER, tx_hash TEXT, note TEXT,
+            created_at TEXT DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS withdrawals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER, coin TEXT, amount REAL, fee REAL, net REAL,
+            address TEXT, status TEXT DEFAULT 'pending', tx_hash TEXT,
+            created_at TEXT DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS collateral (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER UNIQUE, coin TEXT, amount REAL, usd_value REAL,
+            kind TEXT, active INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT (datetime('now'))
         );
         """)
+        # Eski veritabanları için geçiş
+        for stmt in (
+            "ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN sec_code TEXT DEFAULT ''",
+            "ALTER TABLE deposit_addr ADD COLUMN pending_bal REAL DEFAULT 0",
+        ):
+            try:
+                await db.execute(stmt)
+            except Exception:
+                pass
         await db.commit()
 
 
@@ -169,7 +185,7 @@ async def cfg_get(key: str, default=None):
             row = await c.fetchone()
             if row:
                 try: return json.loads(row[0])
-                except: return row[0]
+                except Exception: return row[0]
             return default
 
 async def cfg_set(key: str, value) -> None:
@@ -201,13 +217,32 @@ async def exe(q: str, p: tuple = ()) -> int:
         await db.commit()
         return cur.lastrowid
 
+async def exec_count(q: str, p: tuple = ()) -> int:
+    """Etkilenen satır sayısını döndürür (atomik durum geçişleri için)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(q, p)
+        await db.commit()
+        return cur.rowcount
+
+# ── Ayar kısayolları ──
+async def get_group_id() -> int:
+    v = await cfg_get("group_id", GROUP_ID_ENV)
+    try: return int(v)
+    except Exception: return 0
+
+async def contact_url() -> str:
+    u = str(await cfg_get("contact_admin", CONTACT_ADMIN)).lstrip("@")
+    return f"https://t.me/{u}"
+
+async def community_link() -> str:
+    return await cfg_get("community_link", COMMUNITY_LINK) or ""
+
 # ═══════════════════════════════════════════════════════════
 #  BAKİYE YARDIMCILARI
 # ═══════════════════════════════════════════════════════════
 
 async def get_balance(user_id: int, coin: str) -> float:
-    coin = normalize_coin(coin)
-    row = await one("SELECT amount FROM balances WHERE user_id=? AND coin=?", (user_id, coin))
+    row = await one("SELECT amount FROM balances WHERE user_id=? AND coin=?", (user_id, normalize_coin(coin)))
     return row["amount"] if row else 0.0
 
 async def add_balance(user_id: int, coin: str, amount: float) -> float:
@@ -219,69 +254,29 @@ async def add_balance(user_id: int, coin: str, amount: float) -> float:
     return await get_balance(user_id, coin)
 
 async def sub_balance(user_id: int, coin: str, amount: float) -> bool:
-    coin = normalize_coin(coin)
-    bal = await get_balance(user_id, coin)
-    if bal < amount - 0.000001:
-        return False
-    await exe("UPDATE balances SET amount = amount - ? WHERE user_id=? AND coin=?", (amount, user_id, coin))
-    return True
+    """Atomik düşüm (yarış durumuna karşı güvenli)."""
+    rc = await exec_count(
+        "UPDATE balances SET amount = amount - ? WHERE user_id=? AND coin=? AND amount >= ?",
+        (amount, user_id, normalize_coin(coin), amount - 0.000001),
+    )
+    return rc > 0
 
 async def all_balances(user_id: int) -> Dict[str, float]:
     rows = await many("SELECT coin, amount FROM balances WHERE user_id=? AND amount > 0.000001", (user_id,))
     return {r["coin"]: r["amount"] for r in rows}
 
-async def log_wallet_tx(user_id: int, type_: str, coin: str, amount: float,
-                         fee: float = 0, counterpart: int = None,
-                         tx_hash: str = None, note: str = None) -> None:
-    coin = normalize_coin(coin)
+async def log_wallet_tx(user_id: int, type_: str, coin: str, amount: float, fee: float = 0,
+                        counterpart: int = None, tx_hash: str = None, note: str = None) -> None:
     await exe(
         "INSERT INTO wallet_tx(user_id,type,coin,amount,fee,counterpart,tx_hash,note) VALUES(?,?,?,?,?,?,?,?)",
-        (user_id, type_, coin, amount, fee, counterpart, tx_hash, note)
+        (user_id, type_, normalize_coin(coin), amount, fee, counterpart, tx_hash, note),
     )
 
 # ═══════════════════════════════════════════════════════════
-#  CÜZDAN ÜRETİCİ
+#  FİYATLAR
 # ═══════════════════════════════════════════════════════════
 
-def gen_tron() -> Tuple[str, str]:
-    try:
-        from tronpy.keys import PrivateKey
-        pk = PrivateKey(secrets.token_bytes(32))
-        return pk.public_key.to_base58check_address(), pk.hex()
-    except Exception:
-        priv  = secrets.token_hex(32)
-        raw   = hashlib.sha256(bytes.fromhex(priv)).digest()
-        chars = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-        addr  = "T" + "".join(chars[b % 58] for b in raw[:33])
-        return addr, priv
-
-def gen_eth() -> Tuple[str, str]:
-    try:
-        from eth_account import Account
-        a = Account.create(extra_entropy=secrets.token_hex(32))
-        return a.address, a.key.hex()
-    except Exception:
-        priv = "0x" + secrets.token_hex(32)
-        h    = hashlib.sha256(priv.encode()).hexdigest()
-        return "0x" + h[:40], priv
-
-def gen_btc() -> Tuple[str, str]:
-    priv  = secrets.token_hex(32)
-    raw   = hashlib.sha256(bytes.fromhex(priv)).digest()
-    chars = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-    addr  = "1" + "".join(chars[b % 58] for b in raw[:33])
-    return addr, priv
-
-def make_addr(coin: str) -> Tuple[str, str]:
-    c = normalize_coin(coin)
-    if c in ("TRX", "USDT_TRC20"): return gen_tron()
-    if c == "ETH":                  return gen_eth()
-    if c == "BTC":                  return gen_btc()
-    raise ValueError(f"Bilinmeyen coin: {coin}")
-
-# ═══════════════════════════════════════════════════════════
-#  BLOCKCHAIN BAKIYE SORGULAMA
-# ═══════════════════════════════════════════════════════════
+_price_cache: Dict = {"t": 0.0, "d": {}}
 
 async def _get(url: str, headers: dict = None) -> dict:
     try:
@@ -292,10 +287,47 @@ async def _get(url: str, headers: dict = None) -> dict:
         log.warning("HTTP %s: %s", url, e)
         return {}
 
+async def get_prices() -> Dict[str, float]:
+    """USD fiyatları (5 dk önbellek). Alınamazsa son bilinen değer; hiç yoksa boş sözlük."""
+    if time.time() - _price_cache["t"] < 300 and _price_cache["d"]:
+        return _price_cache["d"]
+    d = await _get("https://api.coingecko.com/api/v3/simple/price?ids=tron,ethereum&vs_currencies=usd")
+    try:
+        p = {"TRX": float(d["tron"]["usd"]), "ETH": float(d["ethereum"]["usd"]), "USDT_TRC20": 1.0}
+        _price_cache.update(t=time.time(), d=p)
+        return p
+    except Exception:
+        return _price_cache["d"] or {"USDT_TRC20": 1.0}
+
+# ═══════════════════════════════════════════════════════════
+#  CÜZDAN ÜRETİCİ  (sahte adres üretimi YOK — kütüphane yoksa hata verir)
+# ═══════════════════════════════════════════════════════════
+
+def gen_tron() -> Tuple[str, str]:
+    from tronpy.keys import PrivateKey
+    pk = PrivateKey(secrets.token_bytes(32))
+    return pk.public_key.to_base58check_address(), pk.hex()
+
+def gen_eth() -> Tuple[str, str]:
+    from eth_account import Account
+    a = Account.create(extra_entropy=secrets.token_hex(32))
+    return a.address, a.key.hex()
+
+def make_addr(coin: str) -> Tuple[str, str]:
+    c = normalize_coin(coin)
+    if c in ("TRX", "USDT_TRC20"): return gen_tron()
+    if c == "ETH":                  return gen_eth()
+    raise ValueError(f"Desteklenmeyen coin: {coin}")
+
+# ═══════════════════════════════════════════════════════════
+#  BLOCKCHAIN
+# ═══════════════════════════════════════════════════════════
+
 async def chain_bal_trx(addr: str) -> float:
     h = {"TRON-PRO-API-KEY": TRON_API_KEY} if TRON_API_KEY else {}
     d = await _get(f"https://api.trongrid.io/v1/accounts/{addr}", h)
-    return d.get("data", [{}])[0].get("balance", 0) / 1_000_000
+    try: return d.get("data", [{}])[0].get("balance", 0) / 1_000_000
+    except Exception: return 0.0
 
 async def chain_bal_usdt(addr: str) -> float:
     h = {"TRON-PRO-API-KEY": TRON_API_KEY} if TRON_API_KEY else {}
@@ -309,76 +341,71 @@ async def chain_bal_eth(addr: str) -> float:
     try:
         async with aiohttp.ClientSession() as s:
             async with s.post("https://cloudflare-eth.com",
-                              json={"jsonrpc":"2.0","method":"eth_getBalance","params":[addr,"latest"],"id":1},
+                              json={"jsonrpc": "2.0", "method": "eth_getBalance", "params": [addr, "latest"], "id": 1},
                               timeout=aiohttp.ClientTimeout(total=12)) as r:
                 d = await r.json()
-                return int(d.get("result","0x0"), 16) / 1e18
-    except: return 0.0
-
-async def chain_bal_btc(addr: str) -> float:
-    d  = await _get(f"https://blockstream.info/api/address/{addr}")
-    cs = d.get("chain_stats", {})
-    return (cs.get("funded_txo_sum", 0) - cs.get("spent_txo_sum", 0)) / 1e8
+                return int(d.get("result", "0x0"), 16) / 1e18
+    except Exception:
+        return 0.0
 
 async def chain_balance(coin: str, addr: str) -> float:
     c = normalize_coin(coin)
-    if c == "TRX":         return await chain_bal_trx(addr)
-    if c == "USDT_TRC20":  return await chain_bal_usdt(addr)
-    if c == "ETH":         return await chain_bal_eth(addr)
-    if c == "BTC":         return await chain_bal_btc(addr)
+    if c == "TRX":        return await chain_bal_trx(addr)
+    if c == "USDT_TRC20": return await chain_bal_usdt(addr)
+    if c == "ETH":        return await chain_bal_eth(addr)
     return 0.0
 
-# ═══════════════════════════════════════════════════════════
-#  KRİPTO GÖNDERME
-# ═══════════════════════════════════════════════════════════
+def _send_tron_sync(from_addr, privkey, to_addr, amount, coin):
+    from tronpy import Tron
+    from tronpy.keys import PrivateKey
+    from tronpy.providers import HTTPProvider
+    provider = HTTPProvider(api_key=TRON_API_KEY) if TRON_API_KEY else None
+    client = Tron(provider=provider)
+    pk = PrivateKey(bytes.fromhex(privkey))
+    sun = int(round(amount * 1_000_000))
+    if coin == "TRX":
+        txn = client.trx.transfer(from_addr, to_addr, sun).memo("AhbapWallet").build().sign(pk)
+    else:
+        contract = client.get_contract(USDT_CONTRACT)
+        txn = contract.functions.transfer(to_addr, sun).with_owner(from_addr).fee_limit(20_000_000).build().sign(pk)
+    res = txn.broadcast().wait()
+    return res.get("id") or res.get("txid")
 
 async def send_tron(from_addr: str, privkey: str, to_addr: str, amount: float, coin: str) -> Optional[str]:
     try:
-        from tronpy import Tron
-        from tronpy.keys import PrivateKey
-        from tronpy.providers import HTTPProvider
-        provider = HTTPProvider(api_key=TRON_API_KEY) if TRON_API_KEY else None
-        client   = Tron(provider=provider)
-        pk       = PrivateKey(bytes.fromhex(privkey))
-        if coin == "TRX":
-            txn = client.trx.transfer(from_addr, to_addr, int(amount * 1_000_000)).memo("Escrow").build().sign(pk)
-        else:
-            contract = client.get_contract(USDT_CONTRACT)
-            txn = contract.functions.transfer(to_addr, int(amount * 1_000_000)).with_owner(from_addr).fee_limit(20_000_000).build().sign(pk)
-        res = txn.broadcast().wait()
-        return res.get("id") or res.get("txid")
+        return await asyncio.to_thread(_send_tron_sync, from_addr, privkey, to_addr, amount, coin)
     except Exception as e:
         log.error("Tron send: %s", e)
         return None
 
+def _send_eth_sync(privkey, to_addr, amount):
+    from eth_account import Account
+    from web3 import Web3
+    w3 = Web3(Web3.HTTPProvider("https://cloudflare-eth.com"))
+    acct = Account.from_key(privkey)
+    tx = {"to": to_addr, "value": w3.to_wei(amount, "ether"), "gas": 21000,
+          "gasPrice": w3.eth.gas_price, "nonce": w3.eth.get_transaction_count(acct.address), "chainId": 1}
+    signed = acct.sign_transaction(tx)
+    raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+    return w3.eth.send_raw_transaction(raw).hex()
+
 async def send_eth(privkey: str, to_addr: str, amount: float) -> Optional[str]:
     try:
-        from eth_account import Account
-        from web3 import Web3
-        w3   = Web3(Web3.HTTPProvider("https://cloudflare-eth.com"))
-        acct = Account.from_key(privkey)
-        tx   = {"to": to_addr, "value": w3.to_wei(amount, "ether"), "gas": 21000,
-                "gasPrice": w3.eth.gas_price, "nonce": w3.eth.get_transaction_count(acct.address), "chainId": 1}
-        signed = acct.sign_transaction(tx)
-        return w3.eth.send_raw_transaction(signed.rawTransaction).hex()
+        return await asyncio.to_thread(_send_eth_sync, privkey, to_addr, amount)
     except Exception as e:
         log.error("ETH send: %s", e)
         return None
 
 async def send_crypto(coin: str, from_addr: str, privkey: str, to_addr: str, amount: float) -> Optional[str]:
     c = normalize_coin(coin)
-    if c in ("TRX", "USDT_TRC20"):
-        return await send_tron(from_addr, privkey, to_addr, amount, c)
-    if c == "ETH":
-        return await send_eth(privkey, to_addr, amount)
+    if c in ("TRX", "USDT_TRC20"): return await send_tron(from_addr, privkey, to_addr, amount, c)
+    if c == "ETH":                  return await send_eth(privkey, to_addr, amount)
     return None
 
 async def master_send(coin: str, to_addr: str, amount: float) -> Optional[str]:
     c = normalize_coin(coin)
-    if c in ("TRX", "USDT_TRC20"):
-        return await send_crypto(c, MASTER_TRX_ADDR, MASTER_TRX_KEY, to_addr, amount)
-    if c == "ETH":
-        return await send_eth(MASTER_ETH_KEY, to_addr, amount)
+    if c in ("TRX", "USDT_TRC20"): return await send_crypto(c, MASTER_TRX_ADDR, MASTER_TRX_KEY, to_addr, amount)
+    if c == "ETH":                  return await send_eth(MASTER_ETH_KEY, to_addr, amount)
     return None
 
 # ═══════════════════════════════════════════════════════════
@@ -394,635 +421,399 @@ def is_admin(uid: int) -> bool:
 def is_group(msg: Message) -> bool:
     return msg.chat.type in ("group", "supergroup")
 
-def ikb(*rows) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=t, callback_data=cb) for t, cb in row]
-        for row in rows
-    ])
-
-def coin_display(coin: str) -> str:
-    c = normalize_coin(coin)
-    if c == "USDT_TRC20": return "USDT"
-    return c
+def ikb(*rows, home: bool = False) -> InlineKeyboardMarkup:
+    """(metin, callback_data veya URL) çiftlerinden klavye. home=True → altına Ana Menü ekler."""
+    kb = []
+    for row in rows:
+        r = []
+        for t, v in row:
+            if v.startswith(("http://", "https://", "tg://")):
+                r.append(InlineKeyboardButton(text=t, url=v))
+            else:
+                r.append(InlineKeyboardButton(text=t, callback_data=v))
+        kb.append(r)
+    if home:
+        kb.append([InlineKeyboardButton(text="🏠 Ana Menü", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=kb)
 
 def fmt_bal(bals: Dict[str, float]) -> str:
     if not bals:
         return "Bakiye yok"
-    lines = []
-    for c, v in bals.items():
-        emoji = COIN_EMOJI.get(c, "💰")
-        lines.append(f"  {emoji} {coin_display(c)}: <b>{v:.6f}</b>")
-    return "\n".join(lines)
+    return "\n".join(f"  {COIN_EMOJI.get(c, '💰')} {coin_display(c)}: <b>{num(v)}</b>" for c, v in bals.items())
+
+_WORDS_A = ["HIZLI", "GÜÇLÜ", "ALTIN", "GÜMÜŞ", "PARLAK", "SESSİZ", "CESUR", "AKILLI", "DEMİR", "KARLI"]
+_WORDS_B = ["YILDIZ", "ASLAN", "KARTAL", "ŞİMŞEK", "KALKAN", "OKYANUS", "DAĞ", "KURT", "FIRTINA", "GÜNEŞ"]
 
 async def ensure_user(user) -> None:
-    await exe("INSERT OR REPLACE INTO users(user_id,username,full_name) VALUES(?,?,?)",
-              (user.id, user.username or "", user.full_name or ""))
+    code = f"{random.choice(_WORDS_A)} {random.choice(_WORDS_B)} {random.randint(10, 99)}"
+    await exe(
+        """INSERT INTO users(user_id,username,full_name,sec_code) VALUES(?,?,?,?)
+           ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, full_name=excluded.full_name""",
+        (user.id, user.username or "", user.full_name or "", code),
+    )
+    await exe("UPDATE users SET sec_code=? WHERE user_id=? AND (sec_code IS NULL OR sec_code='')", (code, user.id))
+    if is_admin(user.id):
+        await exe("UPDATE users SET verified=1 WHERE user_id=?", (user.id,))
 
 async def get_username(uid: int) -> str:
     row = await one("SELECT username, full_name FROM users WHERE user_id=?", (uid,))
     if row:
         if row["username"]: return f"@{row['username']}"
-        if row["full_name"]: return row["full_name"]
+        if row["full_name"]: return esc(row["full_name"])
     return f"#{uid}"
 
+async def safe_edit(call: CallbackQuery, text: str, kb: InlineKeyboardMarkup = None) -> None:
+    """Mesaj düzenlenemiyorsa (GIF/medya) silip yenisini gönderir."""
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            return
+        try: await call.message.delete()
+        except Exception: pass
+        await call.message.answer(text, reply_markup=kb)
+
+async def resolve_target(msg: Message, text: str):
+    """Mesajdaki ilk mention'dan (user_id, ad, (başlangıç, bitiş)) döndürür."""
+    for e in (msg.entities or []):
+        if e.type == "text_mention" and e.user:
+            await ensure_user(e.user)
+            return e.user.id, e.user.full_name or str(e.user.id), (e.offset, e.offset + e.length)
+        if e.type == "mention":
+            uname = text[e.offset + 1:e.offset + e.length]
+            row = await one("SELECT user_id FROM users WHERE LOWER(username)=LOWER(?)", (uname,))
+            return (row["user_id"] if row else None), f"@{uname}", (e.offset, e.offset + e.length)
+    return None, None, None
+
 # ═══════════════════════════════════════════════════════════
-#  ESCROW MESAJ FORMATI
+#  ANA MENÜ
 # ═══════════════════════════════════════════════════════════
 
-async def format_deal_message(d: Dict) -> str:
-    buyer_name  = await get_username(d["buyer_id"])
-    seller_name = await get_username(d["seller_id"])
-    coin        = coin_display(d["coin"])
-    admin_dl    = d.get("admin_deadline", "")[:16] if d.get("admin_deadline") else "—"
-
+async def main_text(uid: int) -> str:
+    u = await one("SELECT username, full_name, sec_code FROM users WHERE user_id=?", (uid,)) or {}
+    name = f"@{u['username']}" if u.get("username") else esc(u.get("full_name") or "Kullanıcı")
     return (
-        f"🤝 <b>Ticaret işlem no:</b> {d['code']}\n"
-        f"📤 Bu ticaret için {buyer_name} bakiyesi <b>{d['amount']} {coin}</b> azaltıldı.\n\n"
-        f"📎 {seller_name} aşağıdaki anlaşma şartlarını yerine getirdiğinde "
-        f"{buyer_name} tarafından yatırılan hakedişi alabilecektir:\n"
-        f" {seller_name} şu işleri yapacak: <b>{d['description']}</b>\n\n"
-        f"  ▪️ Onaylamak için <code>/ticaret onay {d['code']}</code>\n"
-        f"  ▪️ İptal etmek için <code>/ticaret iptal {d['code']}</code> komutları kullanılabilir.\n\n"
-        f"  ▪️ Bu anlaşmayı tekrar görüntülemek için  <code>/ticaretlerim</code> veya "
-        f"<code>/ticaret sorgula {d['code']}</code> komutları kullanabilir.\n\n"
-        
+        f"🔴 <b>İyi günler, {name}</b>\n\n"
+        f"Ne yapmak istersin?\n"
+        f"<i>İlk kez geldiysen /rehber her şeyi adım adım anlatır.</i>\n\n"
+        f"🔐 Güvenlik kodun: <b>{esc(u.get('sec_code') or '-')}</b>\n"
+        f"🆔 ID: <code>{uid}</code>"
     )
+
+async def main_kb(uid: int) -> InlineKeyboardMarkup:
+    link = await community_link()
+    comm = ("💬 Topluluk", link) if link else ("💬 Topluluk", "community")
+    rows = [
+        [("💵 Cüzdan", "wallet"),          ("👀 Anonim Takas", "svc:anon")],
+        [("💶 TL Çekim", "svc:tl"),        ("⭐ TG Premium", "svc:prem")],
+        [("📊 İşlem Geçmişi", "history"),  ("⚡ Komisyonlar", "fees")],
+        [("🛡 Güvenlik & Dil", "security"), comm],
+    ]
+    if is_admin(uid):
+        rows.append([("👑 Admin Panel", "adm:home")])
+    return ikb(*rows)
+
+async def send_main(bot: Bot, chat_id: int, uid: int) -> None:
+    text, kb = await main_text(uid), await main_kb(uid)
+    gif = await cfg_get("gif")
+    if gif:
+        try:
+            if gif.get("type") == "video":
+                await bot.send_video(chat_id, gif["id"], caption=text, reply_markup=kb)
+            else:
+                await bot.send_animation(chat_id, gif["id"], caption=text, reply_markup=kb)
+            return
+        except Exception as e:
+            log.warning("GIF gönderilemedi: %s", e)
+    await bot.send_message(chat_id, text, reply_markup=kb)
 
 # ═══════════════════════════════════════════════════════════
 #  FSM STATES
 # ═══════════════════════════════════════════════════════════
 
 class WithdrawFSM(StatesGroup):
-    coin    = State()
-    amount  = State()
-    address = State()
-    confirm = State()
-
-class SendFSM(StatesGroup):
-    target  = State()
-    coin    = State()
-    amount  = State()
-    confirm = State()
+    coin = State(); amount = State(); address = State(); confirm = State()
 
 class AdminFSM(StatesGroup):
-    send_to      = State()
-    send_amt     = State()
-    broadcast    = State()
-    add_bal_uid  = State()
-    add_bal_coin = State()
-    add_bal_amt  = State()
-
-# ═══════════════════════════════════════════════════════════
-#  ROUTERLAR
-# ═══════════════════════════════════════════════════════════
+    send_to = State(); send_amt = State(); broadcast = State()
+    add_bal_uid = State(); add_bal_coin = State(); add_bal_amt = State()
+    gif = State(); set_value = State()
 
 user_r  = Router()
 admin_r = Router()
 
 # ═══════════════════════════════════════════════════════════
-#  /start  &  /yardim
+#  MIDDLEWARE — kullanıcı kaydı, ban, robot doğrulama (sadece DM)
 # ═══════════════════════════════════════════════════════════
 
-@user_r.message(CommandStart())
-async def cmd_start(msg: Message, state: FSMContext) -> None:
-    await state.clear()
-    await ensure_user(msg.from_user)
-    u = await one("SELECT is_banned FROM users WHERE user_id=?", (msg.from_user.id,))
-    if u and u["is_banned"]:
-        await msg.answer("🚫 Hesabınız yasaklandı.")
-        return
-    await msg.answer(
-        "🔐 <b> Mswap Wallet & Escrow Botu</b>\n\n"
-        "📋 <b>Escrow Komutları:</b>\n"
-        "<code>/tic [miktar] [coin] @kullanici [açıklama]</code>\n"
-        "<i>Örnek: /tic 24 USDT @kullanici sanal kart</i>\n\n"
-        "<code>/ticaret onay [KOD]</code> — Anlaşmayı onayla (teslim aldım)\n"
-        "<code>/ticaret iptal [KOD]</code> — Anlaşmayı iptal et\n"
-        "<code>/ticaret sorgula [KOD]</code> — Anlaşma detayı\n"
-        "<code>/ticaretlerim</code> — Tüm anlaşmalarım\n\n"
-        "💰 <b>Cüzdan (sadece DM):</b>\n"
-        "/bakiye — Bakiyeni görüntüle\n"
-        "/yukle — Kripto bakiye yükle\n"
-        "/cek — Kripto çek\n\n"
-        "➡️ <b>Transfer (DM ve Grup):</b>\n"
-        "<code>/send @kullanici miktar coin</code>\n"
-        "<i>Örnek: /send @kullanici 10 TRX</i>\n\n"
-        f"💸 Komisyon: %{FEE_PERCENT} | ⏰ Admin onay süresi: {ADMIN_APPROVE_HOURS}s"
+class GateMW(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user")
+        if user is None or user.is_bot:
+            return await handler(event, data)
+        await ensure_user(user)
+        u = await one("SELECT is_banned, verified FROM users WHERE user_id=?", (user.id,)) or {}
+
+        if isinstance(event, Message):
+            private = event.chat.type == "private"
+            if u.get("is_banned"):
+                if private: await event.answer("🚫 Hesabınız yasaklandı.")
+                return
+            if private and not u.get("verified") and not (event.text or "").startswith("/start"):
+                await event.answer("🤖 Önce /start yazıp robot doğrulamasını tamamlayın.")
+                return
+        elif isinstance(event, CallbackQuery):
+            if u.get("is_banned"):
+                await event.answer("🚫 Hesabınız yasaklandı.", show_alert=True)
+                return
+            private = event.message is not None and event.message.chat.type == "private"
+            if private and not u.get("verified") and not (event.data or "").startswith("cap:"):
+                await event.answer("🤖 Önce /start ile doğrulama yapın.", show_alert=True)
+                return
+        return await handler(event, data)
+
+user_r.message.outer_middleware(GateMW())
+user_r.callback_query.outer_middleware(GateMW())
+
+# ═══════════════════════════════════════════════════════════
+#  /start — ROBOT DOĞRULAMA
+# ═══════════════════════════════════════════════════════════
+
+CAPTCHA = [("🐶", "köpek"), ("🍕", "pizza"), ("📱", "telefon"), ("⭐", "yıldız"),
+           ("✈️", "uçak"), ("⚽", "futbol topu"), ("☀️", "güneş"), ("🏠", "ev")]
+_captcha: Dict[int, int] = {}
+
+def captcha_content(uid: int) -> Tuple[str, InlineKeyboardMarkup]:
+    order = list(range(len(CAPTCHA)))
+    random.shuffle(order)
+    ans = random.choice(order)
+    _captcha[uid] = ans
+    emo, name = CAPTCHA[ans]
+    rows = [[(CAPTCHA[i][0], f"cap:{i}") for i in order[k:k + 4]] for k in range(0, 8, 4)]
+    text = (
+        "🤖 <b>Robot Doğrulama</b>\n\n"
+        "Güvenliğiniz için hesabınız oluşturulmadan önce kısa bir doğrulama gerekir.\n\n"
+        f"👉 Aşağıdaki butonlardan {emo} <b>{name}</b> olana dokunun."
     )
+    return text, ikb(*rows)
+
+@user_r.message(F.text.regexp(r"^/start(@\w+)?(\s|$)"))
+async def cmd_start(msg: Message, state: FSMContext, bot: Bot) -> None:
+    await state.clear()
+    if msg.chat.type != "private":
+        await msg.answer(f"👋 {BRAND} için bana özelden yazın.")
+        return
+    u = await one("SELECT verified FROM users WHERE user_id=?", (msg.from_user.id,))
+    if u and u["verified"]:
+        await send_main(bot, msg.chat.id, msg.from_user.id)
+    else:
+        text, kb = captcha_content(msg.from_user.id)
+        await msg.answer(text, reply_markup=kb)
+
+@user_r.callback_query(F.data.startswith("cap:"))
+async def cap_cb(call: CallbackQuery, bot: Bot) -> None:
+    uid = call.from_user.id
+    pick = int(call.data.split(":")[1])
+    if _captcha.get(uid) == pick:
+        _captcha.pop(uid, None)
+        await exe("UPDATE users SET verified=1 WHERE user_id=?", (uid,))
+        await safe_edit(call, "✅ <b>Robot doğrulaması başarılı!</b>\n\nHesabınız hazırlanıyor...")
+        await send_main(bot, call.message.chat.id, uid)
+        await call.answer()
+    else:
+        text, kb = captcha_content(uid)
+        await call.answer("❌ Yanlış butona dokundunuz, tekrar deneyin.", show_alert=True)
+        await safe_edit(call, text, kb)
+
+@user_r.callback_query(F.data == "menu")
+async def menu_cb(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    await state.clear()
+    try: await call.message.delete()
+    except Exception: pass
+    await send_main(bot, call.message.chat.id, call.from_user.id)
+    await call.answer()
+
+@user_r.callback_query(F.data == "community")
+async def community_cb(call: CallbackQuery) -> None:
+    await call.answer("💬 Topluluk linki yakında eklenecek.", show_alert=True)
+
+# ═══════════════════════════════════════════════════════════
+#  /rehber  &  /yardim
+# ═══════════════════════════════════════════════════════════
+
+GUIDE = (
+    f"📘 <b>{BRAND} Rehberi</b>\n\n"
+    "1️⃣ <b>Cüzdan → Yatır</b> ile coin seçip size özel adrese gönderim yapın; bakiyeniz otomatik yüklenir.\n"
+    "2️⃣ <b>Cüzdan → Çek</b> ile coin, miktar ve adres girin; talep admin onayına düşer.\n"
+    "3️⃣ Güvenli ticaret için resmi grupta:\n"
+    "<code>/tic [miktar] [coin] @kullanici [açıklama]</code>\n"
+    "<i>Örnek: /tic 24 USDT @kullanici sanal kart</i>\n"
+    "Tutar escrow'da bekler; teslim sonrası alıcı <code>/ticaret onay KOD</code> yazar.\n"
+    "4️⃣ Teminat bırakıp listeye girmek için:\n"
+    f"<code>/teminat [miktar] [USDT|TRX] [TÜR]</code> (min {MIN_COLLATERAL_USD:g}$)\n"
+    "5️⃣ Listeyi görmek için grupta <code>/tlist</code>\n\n"
+    "🆘 Sorun olursa Ana Menü → hizmet butonlarından admin ile iletişime geçin."
+)
+
+@user_r.message(Command("rehber"))
+async def cmd_rehber(msg: Message) -> None:
+    await msg.answer(GUIDE, reply_markup=ikb(home=True) if msg.chat.type == "private" else None)
 
 @user_r.message(Command("yardim", "help"))
 async def cmd_help(msg: Message) -> None:
     await msg.answer(
-        "📋 <b>Tüm Komutlar</b>\n\n"
-        "<b>Escrow (DM ve Grup):</b>\n"
+        "📋 <b>Komutlar</b>\n\n"
+        "<b>Resmi grup:</b>\n"
         "<code>/tic [miktar] [coin] @kullanici [açıklama]</code>\n"
-        "<i>Örnek: /tic 24 USDT @kullanici sanal kart</i>\n\n"
-        "<code>/ticaret onay KOD</code>\n"
-        "<code>/ticaret iptal KOD</code>\n"
-        "<code>/ticaret sorgula KOD</code>\n"
-        "<code>/ticaretlerim</code>\n\n"
-        "<b>Cüzdan (sadece DM):</b>\n"
-        "/bakiye — Bakiyeni gör\n"
-        "/yukle — Kripto yükle\n"
-        "/cek — Kripto çek\n\n"
-        "<b>Transfer (DM ve Grup):</b>\n"
-        "<code>/gonder @kullanici miktar COIN</code>\n"
-        "<code>/send @kullanici miktar COIN</code>\n"
-        "<i>Örnek: /send @kullanici 10 TRX</i>\n\n"
+        "<code>/tlist</code> — Teminatlı kullanıcılar\n\n"
+        "<b>Her yerde:</b>\n"
+        "<code>/ticaret onay KOD</code> · <code>/ticaret iptal KOD</code> (sadece alıcı) · <code>/ticaret sorgula KOD</code>\n"
+        "<code>/ticaretlerim</code>\n"
+        "<code>/teminat [miktar] [USDT|TRX] [TÜR]</code> · <code>/aktif</code> · <code>/pasif</code>\n"
+        "<code>/send @kullanici miktar COIN</code>\n\n"
+        "<b>DM:</b> /start → menü (Cüzdan, Yatır, Çek)"
     )
 
 # ═══════════════════════════════════════════════════════════
-#  /tic — Hızlı escrow
+#  CÜZDAN
 # ═══════════════════════════════════════════════════════════
 
-@user_r.message(Command("tic", "ticaret"))
-async def cmd_tic(msg: Message, state: FSMContext, bot: Bot) -> None:
-    await ensure_user(msg.from_user)
-    uid = msg.from_user.id
-    u   = await one("SELECT is_banned FROM users WHERE user_id=?", (uid,))
-    if u and u["is_banned"]:
-        await msg.answer("🚫 Hesabınız yasaklandı.")
-        return
-
-    text = msg.text or ""
-    parts = text.split()
-    cmd = parts[0].lstrip("/").lower()
-
-    if cmd == "ticaret" and len(parts) >= 2:
-        sub = parts[1].lower()
-        if sub in ("onay", "iptal", "sorgula"):
-            if len(parts) < 3:
-                await msg.answer(f"❌ Kullanım: /ticaret {sub} [KOD]")
-                return
-            code = parts[2].upper()
-            await _handle_ticaret_sub(msg, bot, uid, sub, code)
-            return
-
-    amount      = None
-    coin        = None
-    seller_id   = None
-    seller_name = None
-    desc        = None
-
-    entities = msg.entities or []
-    mention  = next((e for e in entities if e.type in ("mention", "text_mention")), None)
-
-    if mention:
-        if mention.type == "text_mention":
-            seller_id   = mention.user.id
-            seller_name = mention.user.full_name or str(mention.user.id)
-            await ensure_user(mention.user)
-        elif mention.type == "mention":
-            uname = text[mention.offset+1:mention.offset+mention.length]
-            row   = await one("SELECT user_id, full_name, username FROM users WHERE username=?", (uname,))
-            if row:
-                seller_id   = row["user_id"]
-                seller_name = f"@{uname}"
-            else:
-                await msg.answer(
-                    f"❌ @{uname} kullanıcısı bulunamadı.\n"
-                    "Karşı tarafın bota /start yazması gerekiyor."
-                )
-                return
-
-    non_mention_parts = []
-    for i, p in enumerate(parts[1:], 1):
-        if p.startswith("@"): continue
-        part_offset = sum(len(parts[j]) + 1 for j in range(i))
-        is_ment = mention and mention.offset <= part_offset < mention.offset + mention.length
-        if not is_ment:
-            non_mention_parts.append(p)
-
-    desc_parts = []
-    for p in non_mention_parts:
-        if amount is None:
-            try:
-                amount = float(p.replace(",", "."))
-                continue
-            except ValueError:
-                pass
-        if coin is None and p.upper() in COINS:
-            coin = normalize_coin(p)
-            continue
-        desc_parts.append(p)
-
-    desc = " ".join(desc_parts).strip() if desc_parts else None
-
-    if not (amount and coin and seller_id and desc):
-        await msg.answer(
-            "❌ <b>Hatalı kullanım!</b>\n\n"
-            "Doğru format:\n"
-            "<code>/tic [miktar] [coin] @kullanici [açıklama]</code>\n\n"
-            "Desteklenen coinler: USDT, TRX, ETH, BTC\n\n"
-            "Örnek:\n"
-            "<code>/tic 24 USDT @kullanici saha işlemi</code>\n"
-            "<code>/tic 0.5 ETH @kullanici logo tasarımı</code>"
-        )
-        return
-
-    if seller_id == uid:
-        await msg.answer("❌ Kendinizle anlaşma yapamazsınız!")
-        return
-
-    bal = await get_balance(uid, coin)
-    if bal < amount:
-        await msg.answer(
-            f"❌ Yetersiz bakiye!\n\n"
-            f"Gerekli: <b>{amount} {coin_display(coin)}</b>\n"
-            f"Mevcut: <b>{bal:.6f} {coin_display(coin)}</b>\n\n"
-            f"/yukle ile bakiye yükleyebilirsiniz."
-        )
-        return
-
-    ok = await sub_balance(uid, coin, amount)
-    if not ok:
-        await msg.answer("❌ Bakiye işlemi başarısız, tekrar deneyin.")
-        return
-
-    code     = gen_code()
-    admin_dl = (datetime.now() + timedelta(hours=ADMIN_APPROVE_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
-    chat_id  = msg.chat.id
-
-    deal_id = await exe(
-        "INSERT INTO deals(code,buyer_id,seller_id,creator_id,amount,coin,description,status,admin_deadline,chat_id) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (code, uid, seller_id, uid, amount, coin, desc, "confirmed", admin_dl, chat_id)
-    )
-
-    await log_wallet_tx(uid, "escrow_in", coin, amount, note=f"Escrow #{code}")
-
-    d = await one("SELECT * FROM deals WHERE id=?", (deal_id,))
-    deal_msg = await format_deal_message(d)
-
-    await msg.answer(deal_msg)
-
-    if is_group(msg):
-        try:
-            buyer_name = await get_username(uid)
-            await bot.send_message(
-                seller_id,
-                f"📢 <b>Yeni Escrow Anlaşması!</b>\n\n"
-                f"Alıcı: {buyer_name}\n"
-                f"Tutar: <b>{amount} {coin_display(coin)}</b>\n"
-                f"Konu: <b>{desc}</b>\n"
-                f"Kod: <code>{code}</code>\n\n"
-                f"İşi tamamlayınca alıcıya bildirin, onay versin.\n"
-                f"Sorgula: <code>/ticaret sorgula {code}</code>"
-            )
-        except Exception:
-            pass
-
-    log.info("✅ Escrow #%s: buyer=%s seller=%s %s %s", code, uid, seller_id, amount, coin)
-
-
-async def _handle_ticaret_sub(msg: Message, bot: Bot, uid: int, sub: str, code: str) -> None:
-    d = await one("SELECT * FROM deals WHERE code=?", (code,))
-    if not d:
-        await msg.answer(f"❌ <code>{code}</code> kodlu anlaşma bulunamadı.")
-        return
-
-    if sub == "sorgula":
-        if uid not in (d["buyer_id"], d["seller_id"]) and not is_admin(uid):
-            await msg.answer("❌ Bu anlaşmaya erişim yetkiniz yok.")
-            return
-        deal_msg = await format_deal_message(d)
-        status_txt = {
-            "confirmed": "🔐 Devam ediyor",
-            "released":  "✅ Tamamlandı",
-            "cancelled": "❌ İptal edildi",
-            "disputed":  "⚠️ Dispute",
-        }.get(d["status"], d["status"])
-        await msg.answer(deal_msg + f"\n\n📊 <b>Durum:</b> {status_txt}")
-        return
-
-    if sub == "onay":
-        if d["status"] != "confirmed":
-            await msg.answer(f"❌ Bu anlaşma zaten <b>{d['status']}</b> durumunda.")
-            return
-
-        is_group_admin = False
-        if is_group(msg) and d.get("chat_id") == msg.chat.id:
-            try:
-                member = await bot.get_chat_member(msg.chat.id, uid)
-                is_group_admin = member.status in ("administrator", "creator")
-            except Exception:
-                pass
-            if is_group_admin:
-                deadline = datetime.fromisoformat(d["admin_deadline"]) if d.get("admin_deadline") else None
-                if deadline and datetime.now() < deadline:
-                    remaining = deadline - datetime.now()
-                    hours = int(remaining.total_seconds() / 3600)
-                    await msg.answer(
-                        f"⏰ Grup yöneticileri <b>{hours} saat</b> sonra onaylayabilir.\n"
-                        f"Şu an sadece alıcı onaylayabilir."
-                    )
-                    return
-
-        if uid != d["buyer_id"] and not is_group_admin and not is_admin(uid):
-            await msg.answer("❌ Sadece alıcı veya yetki süresi geçmişse grup yöneticisi onaylayabilir.")
-            return
-
-        fee = round(d["amount"] * FEE_PERCENT / 100, 8)
-        net = round(d["amount"] - fee, 8)
-
-        await add_balance(d["seller_id"], d["coin"], net)
-        await log_wallet_tx(d["buyer_id"],  "escrow_fee", d["coin"], fee,  note=f"Komisyon #{code} → master")
-        await log_wallet_tx(d["seller_id"], "escrow_out", d["coin"], net,  counterpart=d["buyer_id"], note=f"Escrow #{code}")
-
-        await exe("UPDATE deals SET status='released' WHERE code=?", (code,))
-
-        buyer_name  = await get_username(d["buyer_id"])
-        seller_name = await get_username(d["seller_id"])
-        coin_disp   = coin_display(d["coin"])
-
-        await msg.answer(
-            f"✅ <b>Anlaşma #{code} Onaylandı!</b>\n\n"
-            f"💰 {net:.6f} {coin_disp} → {seller_name}\n"
-            f"💸 Komisyon (%{FEE_PERCENT}): {fee:.6f} {coin_disp}\n\n"
-            f"🤝 İşlem tamamlandı!"
-        )
-
-        try:
-            await bot.send_message(
-                d["seller_id"],
-                f"🎉 <b>Hakediş Ödendi!</b>\n\n"
-                f"Anlaşma: <b>#{code}</b>\n"
-                f"💰 Net: <b>{net:.6f} {coin_disp}</b>\n"
-                f"Bakiyenize eklendi. /bakiye ile görüntüleyin."
-            )
-        except Exception:
-            pass
-
-        for aid in ADMIN_IDS:
-            try:
-                await bot.send_message(
-                    aid,
-                    f"✅ <b>Escrow #{code} tamamlandı</b>\n"
-                    f"Alıcı: {buyer_name} | Satıcı: {seller_name}\n"
-                    f"Net: {net:.6f} {coin_disp} | Komisyon: {fee:.6f}"
-                )
-            except Exception:
-                pass
-        return
-
-    if sub == "iptal":
-        if d["status"] != "confirmed":
-            await msg.answer(f"❌ Bu anlaşma <b>{d['status']}</b> durumunda, iptal edilemez.")
-            return
-        if uid not in (d["buyer_id"], d["seller_id"]) and not is_admin(uid):
-            await msg.answer("❌ Sadece anlaşma tarafları veya adminler iptal edebilir.")
-            return
-
-        if uid == d["buyer_id"] or is_admin(uid):
-            await add_balance(d["buyer_id"], d["coin"], d["amount"])
-            await log_wallet_tx(d["buyer_id"], "escrow_refund", d["coin"], d["amount"], note=f"İptal #{code}")
-            await exe("UPDATE deals SET status='cancelled' WHERE code=?", (code,))
-
-            buyer_name  = await get_username(d["buyer_id"])
-            seller_name = await get_username(d["seller_id"])
-
-            await msg.answer(
-                f"❌ <b>Anlaşma #{code} İptal Edildi</b>\n\n"
-                f"💰 {d['amount']} {coin_display(d['coin'])} → {buyer_name} iade edildi."
-            )
-            try:
-                await bot.send_message(
-                    d["seller_id"],
-                    f"❌ <b>Anlaşma #{code} iptal edildi.</b>\n"
-                    f"Alıcı tarafından iptal edildi."
-                )
-            except Exception:
-                pass
-        else:
-            existing = await cfg_get(f"cancel_req:{code}")
-            if existing and existing.get("from") == uid:
-                await msg.answer("⏳ İptal talebiniz zaten beklemede.")
-                return
-            await cfg_set(f"cancel_req:{code}", {"from": uid, "code": code})
-            await msg.answer(
-                f"📤 İptal talebiniz alıcıya iletildi.\n"
-                f"Alıcı <code>/ticaret iptal {code}</code> yazarsa iptal gerçekleşir."
-            )
-            try:
-                await bot.send_message(
-                    d["buyer_id"],
-                    f"⚠️ <b>Anlaşma #{code} için iptal talebi!</b>\n\n"
-                    f"Satıcı anlaşmayı iptal etmek istiyor.\n"
-                    f"Kabul etmek için: <code>/ticaret iptal {code}</code>\n"
-                    f"Reddetmek için dikkate almayın."
-                )
-            except Exception:
-                pass
-
-# ═══════════════════════════════════════════════════════════
-#  /ticaretlerim
-# ═══════════════════════════════════════════════════════════
-
-@user_r.message(Command("ticaretlerim"))
-async def cmd_ticaretlerim(msg: Message) -> None:
-    uid   = msg.from_user.id
-    deals = await many(
-        "SELECT * FROM deals WHERE buyer_id=? OR seller_id=? ORDER BY created_at DESC LIMIT 10",
-        (uid, uid)
-    )
-    if not deals:
-        await msg.answer("📭 Henüz anlaşmanız yok.\n<code>/tic miktar coin @kullanici açıklama</code> ile başlayın.")
-        return
-
-    txt = f"📂 <b>Son {len(deals)} Anlaşma:</b>\n\n"
-    for d in deals:
-        role   = "🛒 Alıcı" if d["buyer_id"] == uid else "🏪 Satıcı"
-        status = STATUS_EMOJI.get(d["status"], "❓") + " " + d["status"]
-        txt   += (
-            f"{role} | <b>#{d['code']}</b>\n"
-            f"💰 {d['amount']} {coin_display(d['coin'])} | {status}\n"
-            f"📦 {d['description']}\n"
-            f"🕐 {d['created_at'][:16]}\n"
-            f"<code>/ticaret sorgula {d['code']}</code>\n\n"
-        )
-    await msg.answer(txt)
-
-# ═══════════════════════════════════════════════════════════
-#  /bakiye
-# ═══════════════════════════════════════════════════════════
-
-@user_r.message(Command("bakiye", "balance"))
-async def cmd_bakiye(msg: Message) -> None:
-    if is_group(msg):
-        await msg.answer("⚠️ Bakiye bilgisi gizlilik için sadece DM'de görüntülenir.")
-        return
-    await ensure_user(msg.from_user)
-    uid  = msg.from_user.id
+async def wallet_content(uid: int) -> Tuple[str, InlineKeyboardMarkup]:
     bals = await all_balances(uid)
-
-    txs = await many(
-        "SELECT * FROM wallet_tx WHERE user_id=? ORDER BY created_at DESC LIMIT 5",
-        (uid,)
+    prices = await get_prices()
+    show = {c: bals.get(c, 0.0) for c in ("TRX", "USDT_TRC20")}
+    for c, v in bals.items():
+        show[c] = v
+    total, lines = 0.0, []
+    for c, v in show.items():
+        usd = v * prices.get(c, 0.0)
+        total += usd
+        lines.append(f"• {num(v)} {coin_display(c)} ({usd:.2f}$)")
+    text = (
+        f"💼 <b>{BRAND} Cüzdanım</b>\n\n"
+        f"Toplam değer: ≈ <b>{total:.2f}$</b>\n\n" + "\n".join(lines)
     )
-    tx_txt = ""
-    if txs:
-        tx_txt = "\n\n📜 <b>Son İşlemler:</b>\n"
-        for t in txs:
-            sign  = "+" if t["type"] in ("deposit","receive","escrow_out","escrow_refund") else "-"
-            emoji = {
-                "deposit":"📥","withdraw":"📤","send":"➡️","receive":"⬅️",
-                "escrow_in":"🔐","escrow_out":"💸","escrow_refund":"↩️","escrow_fee":"💸"
-            }.get(t["type"], "🔄")
-            tx_txt += f"{emoji} {sign}{t['amount']:.6f} {coin_display(t['coin'])} | {t['created_at'][:16]}\n"
-
-    await msg.answer(
-        f"💰 <b>Cüzdanınız</b>\n\n"
-        f"{fmt_bal(bals)}"
-        f"{tx_txt}\n\n"
-        f"📥 /yukle — Kripto yükle\n"
-        f"📤 /cek — Kripto çek",
-        reply_markup=ikb(
-            [("📥 Bakiye Yükle", "wallet:deposit"), ("📤 Çekim Yap", "wallet:withdraw")],
-            [("📜 Tüm Geçmiş",   "wallet:history")]
-        )
+    kb = ikb(
+        [("📥 Yatır", "dep"), ("📤 Çek", "wd")],
+        [("⚡ Anında Çevirim", "svc:swap")],
+        [("🔋 Enerji Kirala", "svc:energy"), ("⏳ Bekleyenler", "pending")],
+        home=True,
     )
+    return text, kb
 
-# ═══════════════════════════════════════════════════════════
-#  /yukle — Bakiye yükleme
-# ═══════════════════════════════════════════════════════════
+@user_r.callback_query(F.data == "wallet")
+async def wallet_cb(call: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    text, kb = await wallet_content(call.from_user.id)
+    await safe_edit(call, text, kb)
+    await call.answer()
 
-@user_r.message(Command("yukle", "deposit"))
-async def cmd_yukle(msg: Message) -> None:
-    if is_group(msg):
-        await msg.answer("⚠️ Bakiye yükleme sadece DM'de yapılır.")
-        return
-    await ensure_user(msg.from_user)
-    await msg.answer(
-        "📥 <b>Bakiye Yükle</b>\n\nHangi kripto ile yüklemek istiyorsunuz?",
-        reply_markup=ikb(
-            [("💎 USDT TRC20", "dep:USDT_TRC20"), ("⚡ TRX", "dep:TRX")],
-            [("🔷 ETH",         "dep:ETH"),        ("₿ BTC",  "dep:BTC")]
-        )
+# ── Yatırma ──
+@user_r.callback_query(F.data == "dep")
+async def dep_menu(call: CallbackQuery) -> None:
+    await safe_edit(
+        call, "📥 <b>Bakiye Yatır</b>\n\nHangi kripto ile yatırmak istiyorsunuz?",
+        ikb([("💎 USDT TRC20", "dep:USDT_TRC20"), ("⚡ TRX", "dep:TRX")],
+            [("🔷 ETH", "dep:ETH")], [("⬅️ Cüzdan", "wallet")], home=True),
     )
+    await call.answer()
 
 @user_r.callback_query(F.data.startswith("dep:"))
 async def dep_coin_select(call: CallbackQuery) -> None:
-    if is_group(call.message):
-        await call.answer("Sadece DM'de kullanılır.", show_alert=True)
-        return
     coin = call.data.split(":")[1]
-    uid  = call.from_user.id
-
-    existing = await one(
-        "SELECT * FROM deposit_addr WHERE user_id=? AND coin=? AND status='waiting'",
-        (uid, coin)
-    )
+    if coin not in PICK_COINS:
+        await call.answer("Desteklenmiyor", show_alert=True); return
+    uid = call.from_user.id
+    existing = await one("SELECT * FROM deposit_addr WHERE user_id=? AND coin=? AND status='waiting'", (uid, coin))
     if existing:
         addr = existing["address"]
     else:
-        addr, privkey = make_addr(coin)
-        await exe(
-            "INSERT INTO deposit_addr(user_id,coin,address,privkey) VALUES(?,?,?,?)",
-            (uid, coin, addr, privkey)
-        )
-
+        try:
+            addr, privkey = make_addr(coin)
+        except Exception as e:
+            log.error("Adres üretilemedi: %s", e)
+            await call.answer("❌ Adres üretilemedi, admin ile iletişime geçin.", show_alert=True)
+            return
+        await exe("INSERT INTO deposit_addr(user_id,coin,address,privkey) VALUES(?,?,?,?)", (uid, coin, addr, privkey))
     disp = coin_display(coin)
-    await call.message.edit_text(
-        f"📥 <b>{disp} Yükleme Adresi</b>\n\n"
-        f"<code>{addr}</code>\n\n"
+    await safe_edit(
+        call,
+        f"📥 <b>{disp} Yatırma Adresi</b>\n\n<code>{addr}</code>\n\n"
         f"✅ Bu adrese gönderin — bakiyeniz otomatik yüklenir.\n"
         f"🔄 Kontrol sıklığı: {MONITOR_SEC} saniye\n\n"
-        f"⚠️ Sadece <b>{disp}</b> gönderin!"
+        f"⚠️ Sadece <b>{disp}</b> gönderin! Farklı coin/ağ gönderimleri kaybolur.",
+        ikb([("⬅️ Cüzdan", "wallet")], home=True),
     )
     await call.answer()
 
-@user_r.callback_query(F.data == "wallet:deposit")
-async def wallet_deposit_btn(call: CallbackQuery) -> None:
-    if is_group(call.message):
-        await call.answer("Sadece DM'de kullanılır.", show_alert=True)
-        return
-    await call.message.answer(
-        "📥 <b>Bakiye Yükle</b>\n\nHangi kripto ile yüklemek istiyorsunuz?",
-        reply_markup=ikb(
-            [("💎 USDT TRC20", "dep:USDT_TRC20"), ("⚡ TRX", "dep:TRX")],
-            [("🔷 ETH",         "dep:ETH"),        ("₿ BTC",  "dep:BTC")]
-        )
-    )
-    await call.answer()
-
-# ═══════════════════════════════════════════════════════════
-#  /cek — Bakiye çekme
-# ═══════════════════════════════════════════════════════════
-
-@user_r.message(Command("cek", "withdraw"))
-async def cmd_cek(msg: Message, state: FSMContext) -> None:
-    if is_group(msg):
-        await msg.answer("⚠️ Çekim sadece DM'de yapılır.")
-        return
-    await ensure_user(msg.from_user)
-    uid  = msg.from_user.id
-    bals = await all_balances(uid)
+# ── Çekim ──
+@user_r.callback_query(F.data == "wd")
+async def wd_start(call: CallbackQuery, state: FSMContext) -> None:
+    bals = {c: v for c, v in (await all_balances(call.from_user.id)).items() if c in PICK_COINS}
     if not bals:
-        await msg.answer("💸 Çekilecek bakiyeniz yok. Önce /yukle ile yükleyin.")
-        return
+        await safe_edit(call, "💸 Çekilecek bakiyeniz yok. Önce <b>Yatır</b> ile bakiye yükleyin.",
+                        ikb([("📥 Yatır", "dep")], home=True))
+        await call.answer(); return
     await state.set_state(WithdrawFSM.coin)
-    btns = [(f"{COIN_EMOJI.get(c,'💰')} {coin_display(c)} ({v:.4f})", f"wd_coin:{c}") for c, v in bals.items()]
-    rows = [btns[i:i+2] for i in range(0, len(btns), 2)]
-    await msg.answer(
-        f"📤 <b>Çekim Yap</b>\n⚠️ Komisyon: %{FEE_PERCENT}\n\nHangi coini çekmek istiyorsunuz?",
-        reply_markup=ikb(*rows)
+    btns = [(f"{COIN_EMOJI.get(c, '💰')} {coin_display(c)} ({num(v)})", f"wd_coin:{c}") for c, v in bals.items()]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    await safe_edit(
+        call,
+        f"📤 <b>Çekim Yap</b>\n\nBakiyeleriniz:\n{fmt_bal(bals)}\n\n"
+        f"Hangi coinde çekim yapmak istiyorsunuz?\n💸 Komisyon: %{FEE_PERCENT}",
+        ikb(*rows, home=True),
     )
+    await call.answer()
 
 @user_r.callback_query(F.data.startswith("wd_coin:"), StateFilter(WithdrawFSM.coin))
 async def wd_coin(call: CallbackQuery, state: FSMContext) -> None:
     coin = call.data.split(":")[1]
-    uid  = call.from_user.id
-    bal  = await get_balance(uid, coin)
+    bal = await get_balance(call.from_user.id, coin)
+    if coin not in PICK_COINS or bal <= 0:
+        await call.answer("Bu coinde bakiyeniz yok.", show_alert=True); return
     await state.update_data(coin=coin, bal=bal)
     await state.set_state(WithdrawFSM.amount)
-    await call.message.edit_text(
+    await safe_edit(
+        call,
         f"📤 <b>Çekim — {coin_display(coin)}</b>\n\n"
-        f"Mevcut bakiye: <b>{bal:.6f} {coin_display(coin)}</b>\n"
-        f"Komisyon: %{FEE_PERCENT}\n\n"
-        f"Çekmek istediğiniz miktarı yazın:\n"
-        f"<i>Tümünü çekmek için: all | İptal: iptal</i>"
+        f"Mevcut bakiye: <b>{num(bal)} {coin_display(coin)}</b>\nKomisyon: %{FEE_PERCENT}\n\n"
+        f"Çekmek istediğiniz <b>miktarı</b> yazın:\n<i>Tümü için: all · Vazgeçmek için: iptal</i>",
+        ikb(home=True),
     )
     await call.answer()
 
-@user_r.message(StateFilter(WithdrawFSM.amount))
+@user_r.message(StateFilter(WithdrawFSM.amount), F.text, ~F.text.startswith("/"))
 async def wd_amount(msg: Message, state: FSMContext) -> None:
     data = await state.get_data()
-    bal  = data["bal"]
-    text = msg.text.strip().lower()
+    bal, text = data["bal"], msg.text.strip().lower()
     if text == "iptal":
-        await state.clear()
-        await msg.answer("❌ İptal edildi.")
-        return
+        await state.clear(); await msg.answer("❌ İptal edildi.", reply_markup=ikb(home=True)); return
     if text == "all":
         amount = bal
     else:
         try:
             amount = float(text.replace(",", "."))
-            if amount <= 0 or amount > bal:
+            if amount <= 0 or amount > bal + 0.000001:
                 raise ValueError
         except ValueError:
-            await msg.answer(f"❌ Geçersiz miktar. Maks: {bal:.6f}\n<i>İptal için: iptal</i>")
+            await msg.answer(f"❌ Geçersiz miktar. Maksimum: <b>{num(bal)}</b>\n<i>Vazgeçmek için: iptal</i>")
             return
     await state.update_data(amount=amount)
     await state.set_state(WithdrawFSM.address)
     await msg.answer(
-        f"📤 Miktar: <b>{amount:.6f} {data['coin']}</b>\n\n"
-        f"Göndereceğiniz <b>{coin_display(data['coin'])}</b> adresini girin:"
+        f"📤 Miktar: <b>{num(amount)} {coin_display(data['coin'])}</b>\n\n"
+        f"Göndereceğiniz <b>{coin_display(data['coin'])}</b> cüzdan <b>adresini</b> yazın:"
     )
 
-@user_r.message(StateFilter(WithdrawFSM.address))
+@user_r.message(StateFilter(WithdrawFSM.address), F.text, ~F.text.startswith("/"))
 async def wd_address(msg: Message, state: FSMContext) -> None:
-    data = await state.get_data()
-    addr = msg.text.strip()
+    data, addr = await state.get_data(), msg.text.strip()
     coin = data["coin"]
-    if msg.text.strip().lower() == "iptal":
-        await state.clear()
-        await msg.answer("❌ İptal edildi.")
-        return
+    if addr.lower() == "iptal":
+        await state.clear(); await msg.answer("❌ İptal edildi.", reply_markup=ikb(home=True)); return
     valid = (
-        (coin in ("TRX","USDT_TRC20") and addr.startswith("T") and len(addr) == 34) or
-        (coin == "ETH"                and addr.startswith("0x") and len(addr) == 42) or
-        (coin == "BTC"                and (addr.startswith("1") or addr.startswith("3") or addr.startswith("bc1")))
+        (coin in ("TRX", "USDT_TRC20") and re.fullmatch(r"T[1-9A-HJ-NP-Za-km-z]{33}", addr)) or
+        (coin == "ETH" and re.fullmatch(r"0x[0-9a-fA-F]{40}", addr))
     )
     if not valid:
         await msg.answer(f"❌ Geçersiz {coin_display(coin)} adresi. Tekrar girin:")
@@ -1032,340 +823,599 @@ async def wd_address(msg: Message, state: FSMContext) -> None:
     fee = round(data["amount"] * FEE_PERCENT / 100, 8)
     net = round(data["amount"] - fee, 8)
     await msg.answer(
-        f"📤 <b>Çekim Onayı</b>\n\n"
+        f"📤 <b>Çekim Özeti</b>\n\n"
         f"Coin: <b>{coin_display(coin)}</b>\n"
-        f"Miktar: <b>{data['amount']:.6f}</b>\n"
-        f"Komisyon (%{FEE_PERCENT}): <b>{fee:.6f}</b>\n"
-        f"Net gönderilecek: <b>{net:.6f}</b>\n"
-        f"Adres: <code>{addr}</code>\n\n"
-        f"Onaylıyor musunuz?",
-        reply_markup=ikb(
-            [("✅ Onayla", "wd_confirm:yes")],
-            [("❌ İptal",   "wd_confirm:no")]
-        )
+        f"Miktar: <b>{num(data['amount'])}</b>\n"
+        f"Komisyon (%{FEE_PERCENT}): <b>{num(fee)}</b>\n"
+        f"Net gönderilecek: <b>{num(net)}</b>\n"
+        f"Adres: <code>{addr}</code>\n\nOnaylıyor musunuz?",
+        reply_markup=ikb([("✅ Onayla", "wd_confirm:yes"), ("❌ Vazgeç", "wd_confirm:no")]),
     )
 
 @user_r.callback_query(F.data.startswith("wd_confirm:"), StateFilter(WithdrawFSM.confirm))
 async def wd_confirm(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    if call.data == "wd_confirm:no":
+    if call.data.endswith(":no"):
         await state.clear()
-        await call.message.edit_text("❌ İptal edildi.")
-        await call.answer()
-        return
-
-    data   = await state.get_data()
+        await safe_edit(call, "❌ Çekim iptal edildi.", ikb(home=True)); await call.answer(); return
+    data = await state.get_data()
     await state.clear()
-    uid    = call.from_user.id
-    coin   = data["coin"]
-    amount = data["amount"]
-    addr   = data["address"]
-    fee    = round(amount * FEE_PERCENT / 100, 8)
-    net    = round(amount - fee, 8)
+    uid, coin, amount, addr = call.from_user.id, data["coin"], data["amount"], data["address"]
+    fee = round(amount * FEE_PERCENT / 100, 8)
+    net = round(amount - fee, 8)
 
-    ok = await sub_balance(uid, coin, amount)
-    if not ok:
-        await call.message.edit_text("❌ Yetersiz bakiye.")
-        await call.answer()
-        return
+    if not await sub_balance(uid, coin, amount):          # bakiye son kez kontrol edilir
+        await safe_edit(call, "❌ Yetersiz bakiye.", ikb(home=True)); await call.answer(); return
 
-    await call.message.edit_text(f"⏳ <b>{net:.6f} {coin_display(coin)}</b> gönderiliyor...")
-    await call.answer()
+    wid = await exe(
+        "INSERT INTO withdrawals(user_id,coin,amount,fee,net,address) VALUES(?,?,?,?,?,?)",
+        (uid, coin, amount, fee, net, addr),
+    )
+    await log_wallet_tx(uid, "withdraw_hold", coin, amount, fee=fee, note=f"Çekim talebi #{wid} → {addr}")
 
-    tx = await master_send(coin, addr, net)
-    if tx:
-        await log_wallet_tx(uid, "withdraw", coin, amount, fee=fee, tx_hash=tx, note=f"→ {addr}")
-        await call.message.answer(
-            f"✅ <b>Çekim Başarılı!</b>\n\n"
-            f"💰 Gönderilen: <b>{net:.6f} {coin_display(coin)}</b>\n"
-            f"💸 Komisyon: <b>{fee:.6f}</b> (master cüzdana)\n"
-            f"📬 Adres: <code>{addr}</code>\n"
-            f"🔗 TX: <code>{tx}</code>"
-        )
-    else:
-        await add_balance(uid, coin, amount)
-        await call.message.answer(
-            "❌ Otomatik gönderim başarısız.\n"
-            "Admin ile iletişime geçin, bakiyeniz iade edildi."
-        )
-        for aid in ADMIN_IDS:
-            try:
-                await bot.send_message(
-                    aid,
-                    f"🚨 <b>Çekim BAŞARISIZ</b>\n"
-                    f"Kullanıcı: <code>{uid}</code>\n"
-                    f"Coin: {coin_display(coin)} | Net: {net:.6f}\n"
-                    f"Adres: <code>{addr}</code>",
-                    reply_markup=ikb([("💸 Manuel Gönder", f"adm_manual_wd:{uid}:{coin}:{net}:{addr}")])
-                )
-            except Exception:
-                pass
-
-@user_r.callback_query(F.data == "wallet:withdraw")
-async def wallet_wd_btn(call: CallbackQuery, state: FSMContext) -> None:
-    uid  = call.from_user.id
-    bals = await all_balances(uid)
-    if not bals:
-        await call.message.answer("💸 Çekilecek bakiyeniz yok. Önce /yukle ile yükleyin.")
-        await call.answer()
-        return
-    await state.set_state(WithdrawFSM.coin)
-    btns = [(f"{COIN_EMOJI.get(c,'💰')} {coin_display(c)} ({v:.4f})", f"wd_coin:{c}") for c, v in bals.items()]
-    rows = [btns[i:i+2] for i in range(0, len(btns), 2)]
-    await call.message.answer(
-        f"📤 <b>Çekim Yap</b>\n⚠️ Komisyon: %{FEE_PERCENT}\n\nHangi coini çekmek istiyorsunuz?",
-        reply_markup=ikb(*rows)
+    await safe_edit(
+        call,
+        f"⏳ <b>Çekim Talebiniz Alındı</b>\n\n"
+        f"🧾 Talep no: <b>#{wid}</b>\n"
+        f"💰 Gönderilecek: <b>{num(net)} {coin_display(coin)}</b>\n"
+        f"📬 Adres: <code>{addr}</code>\n\n"
+        f"✅ Talebiniz admin onayına iletildi.\n"
+        f"🔗 <b>Çekiminiz ağda göründükten 30 saniye sonra onaylanır.</b>\n"
+        f"Durumu <b>Cüzdan → Bekleyenler</b> bölümünden takip edebilirsiniz.",
+        ikb([("💼 Cüzdan", "wallet")], home=True),
     )
     await call.answer()
+    await notify_admins_withdraw(bot, wid)
 
-@user_r.callback_query(F.data == "wallet:history")
-async def wallet_history(call: CallbackQuery) -> None:
+async def notify_admins_withdraw(bot: Bot, wid: int) -> None:
+    w = await one("SELECT * FROM withdrawals WHERE id=?", (wid,))
+    if not w: return
+    uname = await get_username(w["user_id"])
+    bal_left = await get_balance(w["user_id"], w["coin"])
+    text = (
+        f"🚨 <b>Yeni Çekim Talebi #{wid}</b>\n\n"
+        f"👤 Kullanıcı: {uname} (<code>{w['user_id']}</code>)\n"
+        f"💰 Miktar: <b>{num(w['amount'])} {coin_display(w['coin'])}</b>\n"
+        f"💸 Komisyon: {num(w['fee'])}\n"
+        f"📤 Net gönderilecek: <b>{num(w['net'])}</b>\n"
+        f"📬 Adres: <code>{w['address']}</code>\n"
+        f"📊 Kalan bakiye: {num(bal_left)}"
+    )
+    kb = ikb([("✅ Onayla", f"wdadm_ok:{wid}"), ("❌ Reddet", f"wdadm_no:{wid}")])
+    for aid in ADMIN_IDS:
+        try: await bot.send_message(aid, text, reply_markup=kb)
+        except Exception: pass
+
+# ── Bekleyenler ──
+@user_r.callback_query(F.data == "pending")
+async def pending_cb(call: CallbackQuery) -> None:
     uid = call.from_user.id
-    txs = await many(
-        "SELECT * FROM wallet_tx WHERE user_id=? ORDER BY created_at DESC LIMIT 20",
-        (uid,)
-    )
+    wds = await many("SELECT * FROM withdrawals WHERE user_id=? AND status='pending' ORDER BY id DESC LIMIT 10", (uid,))
+    deals = await many("SELECT * FROM deals WHERE (buyer_id=? OR seller_id=?) AND status='confirmed' ORDER BY id DESC LIMIT 10", (uid, uid))
+    txt = "⏳ <b>Bekleyenler</b>\n\n"
+    if not wds and not deals:
+        txt += "Bekleyen işleminiz yok."
+    if wds:
+        txt += "<b>📤 Çekimler (admin onayı bekliyor)</b>\n"
+        for w in wds:
+            txt += f"• #{w['id']} — {num(w['net'])} {coin_display(w['coin'])}\n"
+        txt += "\n"
+    if deals:
+        txt += "<b>🤝 Açık Ticaretler</b>\n"
+        for d in deals:
+            role = "🛒" if d["buyer_id"] == uid else "🏪"
+            txt += f"• {role} <code>{d['code']}</code> — {num(d['amount'])} {coin_display(d['coin'])}\n"
+    await safe_edit(call, txt, ikb([("⬅️ Cüzdan", "wallet")], home=True))
+    await call.answer()
+
+# ── İşlem geçmişi / komisyon / güvenlik ──
+@user_r.callback_query(F.data == "history")
+async def history_cb(call: CallbackQuery) -> None:
+    txs = await many("SELECT * FROM wallet_tx WHERE user_id=? ORDER BY id DESC LIMIT 15", (call.from_user.id,))
     if not txs:
-        await call.message.edit_text("📜 İşlem geçmişi boş.")
-        await call.answer()
-        return
-    txt = "📜 <b>Son 20 İşlem</b>\n\n"
+        await safe_edit(call, "📊 <b>İşlem Geçmişi</b>\n\nHenüz işlem yok.", ikb(home=True)); await call.answer(); return
+    txt = "📊 <b>Son İşlemler</b>\n\n"
     for t in txs:
-        sign  = "+" if t["type"] in ("deposit","receive","escrow_out","escrow_refund") else "-"
-        emoji = {
-            "deposit":"📥","withdraw":"📤","send":"➡️","receive":"⬅️",
-            "escrow_in":"🔐","escrow_out":"💸","escrow_refund":"↩️","escrow_fee":"💸"
-        }.get(t["type"],"🔄")
-        txt += f"{emoji} {sign}{t['amount']:.6f} {coin_display(t['coin'])} | {t['type']} | {t['created_at'][:16]}\n"
-    await call.message.edit_text(txt)
+        sign = "+" if t["type"] in PLUS_TYPES else "-"
+        txt += f"{TX_EMOJI.get(t['type'], '🔄')} {sign}{num(t['amount'])} {coin_display(t['coin'])} · {t['type']} · {t['created_at'][5:16]}\n"
+    await safe_edit(call, txt, ikb(home=True))
+    await call.answer()
+
+@user_r.callback_query(F.data == "fees")
+async def fees_cb(call: CallbackQuery) -> None:
+    await safe_edit(
+        call,
+        f"⚡ <b>Komisyonlar</b>\n\n"
+        f"📥 Yatırma: <b>Ücretsiz</b>\n"
+        f"📤 Çekim: <b>%{FEE_PERCENT}</b>\n"
+        f"🤝 Escrow (ticaret): <b>%{FEE_PERCENT}</b> (onay anında satıcıdan kesilir)\n"
+        f"➡️ Kullanıcılar arası transfer: <b>Ücretsiz</b>\n\n"
+        f"⏰ Grup yöneticisi onay süresi: <b>{ADMIN_APPROVE_HOURS} saat</b>",
+        ikb(home=True),
+    )
+    await call.answer()
+
+@user_r.callback_query(F.data == "security")
+async def security_cb(call: CallbackQuery) -> None:
+    u = await one("SELECT sec_code FROM users WHERE user_id=?", (call.from_user.id,)) or {}
+    await safe_edit(
+        call,
+        f"🛡 <b>Güvenlik & Dil</b>\n\n"
+        f"🔐 Güvenlik kodun: <b>{esc(u.get('sec_code') or '-')}</b>\n"
+        f"🆔 ID: <code>{call.from_user.id}</code>\n"
+        f"🌐 Dil: 🇹🇷 Türkçe\n\n"
+        f"⚠️ Bot size asla özel anahtar, şifre veya kod sormaz. Güvenlik kodunuzu yalnızca bu botta görürsünüz; "
+        f"başkalarına vermeyin. Resmi iletişim için hizmet butonlarındaki <b>Adminle İletişime Geç</b> linkini kullanın.",
+        ikb(home=True),
+    )
+    await call.answer()
+
+# ── İletişim gerektiren hizmetler ──
+SERVICES = {
+    "anon": ("👀", "Anonim Takas", "Anonim takas işlemleri güvenlik nedeniyle yalnızca yetkili admin üzerinden yürütülür."),
+    "tl": ("💶", "TL Çekim", "TL çekim talepleri IBAN doğrulaması ve manuel işlem gerektirir; admin ile iletişime geçmelisiniz."),
+    "prem": ("⭐", "TG Premium", "Telegram Premium siparişleri admin tarafından hesabınıza tanımlanır; sipariş için admin ile görüşün."),
+    "swap": ("⚡", "Anında Çevirim", "Anında çevirim işlemleri güncel kur ile admin tarafından yapılır."),
+    "energy": ("🔋", "Enerji Kirala", "TRON enerji kiralama işlemi için admin ile iletişime geçmeniz gerekir."),
+}
+
+@user_r.callback_query(F.data.startswith("svc:"))
+async def svc_cb(call: CallbackQuery) -> None:
+    emo, title, desc = SERVICES.get(call.data.split(":")[1], ("ℹ️", "Hizmet", ""))
+    await safe_edit(
+        call,
+        f"{emo} <b>{title}</b>\n\n{desc}\n\n"
+        f"👇 Aşağıdaki butona dokunarak <b>doğrudan admine</b> ulaşabilirsiniz. "
+        f"Hızlı işlem için ID'nizi paylaşın: <code>{call.from_user.id}</code>",
+        ikb([("👤 Adminle İletişime Geç", await contact_url())], home=True),
+    )
     await call.answer()
 
 # ═══════════════════════════════════════════════════════════
-#  /send veya /gonder
+#  ESCROW
+# ═══════════════════════════════════════════════════════════
+
+async def in_official_group(msg: Message) -> bool:
+    gid = await get_group_id()
+    if not is_group(msg):
+        await msg.answer("⚠️ Bu komut sadece resmi grupta kullanılabilir.")
+        return False
+    if not gid:
+        await msg.answer("⚠️ Resmi grup henüz ayarlanmamış. Admin grupta <code>/grupayarla</code> yazmalı.")
+        return False
+    if msg.chat.id != gid:
+        await msg.answer("⚠️ Bu komut sadece resmi grupta kullanılabilir.")
+        return False
+    return True
+
+async def format_deal_message(d: Dict) -> str:
+    buyer, seller = await get_username(d["buyer_id"]), await get_username(d["seller_id"])
+    return (
+        f"🤝 <b>Ticaret işlem no:</b> {d['code']}\n"
+        f"📤 Bu ticaret için {buyer} bakiyesi <b>{num(d['amount'])} {coin_display(d['coin'])}</b> azaltıldı.\n\n"
+        f"📎 {seller} aşağıdaki anlaşma şartlarını yerine getirdiğinde "
+        f"{buyer} tarafından yatırılan hakedişi alabilecektir:\n"
+        f" {seller} şu işleri yapacak: <b>{esc(d['description'])}</b>\n\n"
+        f"  ▪️ Onaylamak için <code>/ticaret onay {d['code']}</code>\n"
+        f"  ▪️ İptal etmek için (sadece alıcı) <code>/ticaret iptal {d['code']}</code>\n\n"
+        f"  ▪️ Bu anlaşmayı tekrar görüntülemek için <code>/ticaretlerim</code> veya "
+        f"<code>/ticaret sorgula {d['code']}</code> komutlarını kullanabilirsiniz."
+    )
+
+async def release_deal(deal_id: int, from_status=("confirmed",)) -> Optional[Dict]:
+    """Atomik: alıcı→satıcı ödeme. Çift ödemeyi engeller."""
+    ph = ",".join("?" * len(from_status))
+    if not await exec_count(f"UPDATE deals SET status='released' WHERE id=? AND status IN ({ph})", (deal_id, *from_status)):
+        return None
+    d = await one("SELECT * FROM deals WHERE id=?", (deal_id,))
+    fee = round(d["amount"] * FEE_PERCENT / 100, 8)
+    net = round(d["amount"] - fee, 8)
+    await add_balance(d["seller_id"], d["coin"], net)
+    await log_wallet_tx(d["buyer_id"], "escrow_fee", d["coin"], fee, note=f"Komisyon #{d['code']}")
+    await log_wallet_tx(d["seller_id"], "escrow_out", d["coin"], net, counterpart=d["buyer_id"], note=f"Escrow #{d['code']}")
+    return {**d, "fee": fee, "net": net}
+
+async def refund_deal(deal_id: int, from_status=("confirmed",), note: str = "İptal") -> Optional[Dict]:
+    ph = ",".join("?" * len(from_status))
+    if not await exec_count(f"UPDATE deals SET status='cancelled' WHERE id=? AND status IN ({ph})", (deal_id, *from_status)):
+        return None
+    d = await one("SELECT * FROM deals WHERE id=?", (deal_id,))
+    await add_balance(d["buyer_id"], d["coin"], d["amount"])
+    await log_wallet_tx(d["buyer_id"], "escrow_refund", d["coin"], d["amount"], note=f"{note} #{d['code']}")
+    return d
+
+@user_r.message(Command("tic"))
+async def cmd_tic(msg: Message, bot: Bot) -> None:
+    if not await in_official_group(msg):
+        return
+    uid, text = msg.from_user.id, msg.text or ""
+    seller_id, seller_name, span = await resolve_target(msg, text)
+    if span is None:
+        await msg.answer(TIC_USAGE); return
+    if seller_id is None:
+        await msg.answer(f"❌ {esc(seller_name)} bulunamadı.\nKarşı tarafın bota özelden /start yazması gerekiyor.")
+        return
+
+    amount = coin = None
+    desc_parts = []
+    for m in re.finditer(r"\S+", text):
+        if m.start() == 0 or (span[0] <= m.start() < span[1]):
+            continue
+        p = m.group()
+        if amount is None:
+            try:
+                amount = float(p.replace(",", ".")); continue
+            except ValueError:
+                pass
+        if coin is None and p.upper() in COINS:
+            coin = normalize_coin(p); continue
+        desc_parts.append(p)
+    desc = " ".join(desc_parts).strip()
+
+    if not (amount and amount > 0 and coin and desc):
+        await msg.answer(TIC_USAGE); return
+    if seller_id == uid:
+        await msg.answer("❌ Kendinizle anlaşma yapamazsınız!"); return
+
+    bal = await get_balance(uid, coin)
+    if bal < amount:
+        await msg.answer(
+            f"❌ Yetersiz bakiye!\n\nGerekli: <b>{num(amount)} {coin_display(coin)}</b>\n"
+            f"Mevcut: <b>{num(bal)} {coin_display(coin)}</b>\n\nBotta <b>Cüzdan → Yatır</b> ile bakiye yükleyebilirsiniz."
+        )
+        return
+    if not await sub_balance(uid, coin, amount):
+        await msg.answer("❌ Bakiye işlemi başarısız, tekrar deneyin."); return
+
+    code = gen_code()
+    dl = (datetime.now() + timedelta(hours=ADMIN_APPROVE_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+    deal_id = await exe(
+        "INSERT INTO deals(code,buyer_id,seller_id,creator_id,amount,coin,description,status,admin_deadline,chat_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (code, uid, seller_id, uid, amount, coin, desc, "confirmed", dl, msg.chat.id),
+    )
+    await log_wallet_tx(uid, "escrow_in", coin, amount, note=f"Escrow #{code}")
+    d = await one("SELECT * FROM deals WHERE id=?", (deal_id,))
+    await msg.answer(await format_deal_message(d))
+
+    try:
+        await bot.send_message(
+            seller_id,
+            f"📢 <b>Yeni Escrow Anlaşması!</b>\n\nAlıcı: {await get_username(uid)}\n"
+            f"Tutar: <b>{num(amount)} {coin_display(coin)}</b>\nKonu: <b>{esc(desc)}</b>\n"
+            f"Kod: <code>{code}</code>\n\nİşi tamamlayınca alıcıya bildirin, onay versin.\n"
+            f"Sorgula: <code>/ticaret sorgula {code}</code>",
+        )
+    except Exception:
+        pass
+    log.info("Escrow #%s: buyer=%s seller=%s %s %s", code, uid, seller_id, amount, coin)
+
+TIC_USAGE = (
+    "❌ <b>Hatalı kullanım!</b>\n\n<code>/tic [miktar] [coin] @kullanici [açıklama]</code>\n"
+    "Desteklenen coinler: USDT, TRX, ETH\n\n<i>Örnek: /tic 24 USDT @kullanici sanal kart</i>"
+)
+
+@user_r.message(Command("ticaret"))
+async def cmd_ticaret(msg: Message, command: CommandObject, bot: Bot) -> None:
+    args = (command.args or "").split()
+    if len(args) < 2 or args[0].lower() not in ("onay", "iptal", "sorgula"):
+        await msg.answer(
+            "❌ Kullanım:\n<code>/ticaret onay KOD</code>\n<code>/ticaret iptal KOD</code> (sadece alıcı)\n"
+            "<code>/ticaret sorgula KOD</code>"
+        )
+        return
+    await _handle_ticaret_sub(msg, bot, msg.from_user.id, args[0].lower(), args[1].upper())
+
+async def _handle_ticaret_sub(msg: Message, bot: Bot, uid: int, sub: str, code: str) -> None:
+    d = await one("SELECT * FROM deals WHERE code=?", (code,))
+    if not d:
+        await msg.answer(f"❌ <code>{esc(code)}</code> kodlu anlaşma bulunamadı."); return
+
+    if sub == "sorgula":
+        if uid not in (d["buyer_id"], d["seller_id"]) and not is_admin(uid):
+            await msg.answer("❌ Bu anlaşmaya erişim yetkiniz yok."); return
+        st = {"confirmed": "🔐 Devam ediyor", "released": "✅ Tamamlandı",
+              "cancelled": "❌ İptal edildi", "disputed": "⚠️ Dispute"}.get(d["status"], d["status"])
+        await msg.answer(await format_deal_message(d) + f"\n\n📊 <b>Durum:</b> {st}")
+        return
+
+    if d["status"] != "confirmed":
+        await msg.answer(f"❌ Bu anlaşma zaten <b>{d['status']}</b> durumunda."); return
+
+    if sub == "onay":
+        allowed = uid == d["buyer_id"] or is_admin(uid)
+        if not allowed and is_group(msg) and d.get("chat_id") == msg.chat.id:
+            try:
+                member = await bot.get_chat_member(msg.chat.id, uid)
+                if member.status in ("administrator", "creator"):
+                    dl = datetime.strptime(d["admin_deadline"], "%Y-%m-%d %H:%M:%S") if d.get("admin_deadline") else None
+                    if dl and datetime.now() < dl:
+                        hrs = int((dl - datetime.now()).total_seconds() / 3600)
+                        await msg.answer(f"⏰ Grup yöneticileri <b>{hrs} saat</b> sonra onaylayabilir. Şu an sadece alıcı onaylayabilir.")
+                        return
+                    allowed = True
+            except Exception:
+                pass
+        if not allowed:
+            await msg.answer("❌ Sadece alıcı (veya süresi geçmişse grup yöneticisi) onaylayabilir."); return
+
+        res = await release_deal(d["id"])
+        if not res:
+            await msg.answer("❌ Bu anlaşma zaten işlendi."); return
+        buyer, seller, cd = await get_username(d["buyer_id"]), await get_username(d["seller_id"]), coin_display(d["coin"])
+        await msg.answer(
+            f"✅ <b>Anlaşma #{code} Onaylandı!</b>\n\n💰 {num(res['net'])} {cd} → {seller}\n"
+            f"💸 Komisyon (%{FEE_PERCENT}): {num(res['fee'])} {cd}\n\n🤝 İşlem tamamlandı!"
+        )
+        try:
+            await bot.send_message(d["seller_id"], f"🎉 <b>Hakediş Ödendi!</b>\n\nAnlaşma: <b>#{code}</b>\n"
+                                   f"💰 Net: <b>{num(res['net'])} {cd}</b>\nBakiyenize eklendi.")
+        except Exception: pass
+        for aid in ADMIN_IDS:
+            try:
+                await bot.send_message(aid, f"✅ <b>Escrow #{code} tamamlandı</b>\nAlıcı: {buyer} | Satıcı: {seller}\n"
+                                       f"Net: {num(res['net'])} {cd} | Komisyon: {num(res['fee'])}")
+            except Exception: pass
+        return
+
+    if sub == "iptal":
+        if uid != d["buyer_id"]:
+            await msg.answer("❌ Bu anlaşmayı sadece <b>alıcı</b> iptal edebilir."); return
+        res = await refund_deal(d["id"], note="İptal")
+        if not res:
+            await msg.answer("❌ Bu anlaşma zaten işlendi."); return
+        await msg.answer(f"❌ <b>Anlaşma #{code} İptal Edildi</b>\n\n"
+                         f"💰 {num(d['amount'])} {coin_display(d['coin'])} → {await get_username(uid)} iade edildi.")
+        try:
+            await bot.send_message(d["seller_id"], f"❌ <b>Anlaşma #{code} iptal edildi.</b>\nAlıcı tarafından iptal edildi.")
+        except Exception: pass
+
+@user_r.message(Command("ticaretlerim"))
+async def cmd_ticaretlerim(msg: Message) -> None:
+    uid = msg.from_user.id
+    deals = await many("SELECT * FROM deals WHERE buyer_id=? OR seller_id=? ORDER BY id DESC LIMIT 10", (uid, uid))
+    if not deals:
+        await msg.answer("📭 Henüz anlaşmanız yok."); return
+    txt = f"📂 <b>Son {len(deals)} Anlaşma:</b>\n\n"
+    for d in deals:
+        role = "🛒 Alıcı" if d["buyer_id"] == uid else "🏪 Satıcı"
+        txt += (f"{role} | <b>#{d['code']}</b>\n💰 {num(d['amount'])} {coin_display(d['coin'])} | "
+                f"{STATUS_EMOJI.get(d['status'], '❓')} {d['status']}\n📦 {esc(d['description'])}\n"
+                f"🕐 {d['created_at'][:16]}\n<code>/ticaret sorgula {d['code']}</code>\n\n")
+    await msg.answer(txt)
+
+# ═══════════════════════════════════════════════════════════
+#  TEMİNAT SİSTEMİ  (/teminat  /aktif  /pasif  /tlist)
+# ═══════════════════════════════════════════════════════════
+
+async def build_tlist() -> Tuple[str, InlineKeyboardMarkup]:
+    rows = await many(
+        "SELECT c.*, u.username, u.full_name FROM collateral c LEFT JOIN users u ON u.user_id=c.user_id "
+        "ORDER BY c.usd_value DESC LIMIT 50"
+    )
+    text = (
+        "🛡 <b>TEMİNATLI KULLANICILAR</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"Aşağıdaki kullanıcılar {BRAND}'ta teminat bırakmıştır.\n\n"
+        "🟢 <b>Yeşil</b> → Aktif: yönlendirme açık, kullanıcı işlem kabul ediyor\n"
+        "🔴 <b>Kırmızı</b> → Pasif: yönlendirme kapalı, şu an işlem kabul etmiyor\n\n"
+        "ℹ️ <b>Teminat bırakmak için:</b>\n"
+        f"<code>/teminat [miktar] [USDT|TRX] [TÜR]</code> (min {MIN_COLLATERAL_USD:g}$)\n"
+        "Botta bakiyesi olan kullanıcılar teminat bırakabilir; bakiyeden düşülür ve otomatik listeye eklenir.\n"
+        "Teminatlılar <code>/aktif</code> ve <code>/pasif</code> komutlarıyla durumunu değiştirir."
+    )
+    if not rows:
+        return text + "\n\n📭 <i>Henüz teminatlı kullanıcı yok.</i>", InlineKeyboardMarkup(inline_keyboard=[])
+    kb = []
+    for r in rows:
+        uname = r.get("username") or ""
+        label = f"@{uname}" if uname else (r.get("full_name") or str(r["user_id"]))
+        btn_text = f"{'🟢' if r['active'] else '🔴'} {label} > {int(r['usd_value'])}$ | {r['kind']}"
+        if r["active"] and uname:
+            kb.append([InlineKeyboardButton(text=btn_text, url=f"https://t.me/{uname}")])
+        else:
+            kb.append([InlineKeyboardButton(text=btn_text, callback_data=f"tl_off:{r['user_id']}")])
+    return text, InlineKeyboardMarkup(inline_keyboard=kb)
+
+@user_r.callback_query(F.data.startswith("tl_off:"))
+async def tl_off_cb(call: CallbackQuery) -> None:
+    await call.answer("🔴 Bu kullanıcı şu an pasif, yönlendirme kapalı.", show_alert=True)
+
+async def refresh_tlist(bot: Bot) -> None:
+    ref = await cfg_get("tlist_msg")
+    if not ref: return
+    text, kb = await build_tlist()
+    try:
+        await bot.edit_message_text(text, chat_id=ref[0], message_id=ref[1], reply_markup=kb)
+    except Exception:
+        pass
+
+@user_r.message(Command("tlist"))
+async def cmd_tlist(msg: Message, bot: Bot) -> None:
+    if not await in_official_group(msg):
+        return
+    try: await msg.delete()
+    except Exception: pass
+    old = await cfg_get("tlist_msg")
+    if old:
+        try: await bot.delete_message(old[0], old[1])
+        except Exception: pass
+    text, kb = await build_tlist()
+    sent = await bot.send_message(msg.chat.id, text, reply_markup=kb)
+    await cfg_set("tlist_msg", [sent.chat.id, sent.message_id])
+
+@user_r.message(Command("teminat"))
+async def cmd_teminat(msg: Message, command: CommandObject, bot: Bot) -> None:
+    uid = msg.from_user.id
+    usage = (f"🛡 <b>Teminat Bırak</b>\n\n<code>/teminat [miktar] [USDT|TRX] [TÜR]</code>\n"
+             f"<i>Örnek: /teminat 1000 USDT SAHA</i>\n\nMinimum: <b>{MIN_COLLATERAL_USD:g}$</b> değerinde. "
+             f"Tutar bakiyenizden düşülür ve otomatik listeye eklenir.")
+    args = (command.args or "").split()
+    if len(args) < 3:
+        await msg.answer(usage); return
+    try:
+        amount = float(args[0].replace(",", "."))
+    except ValueError:
+        await msg.answer(usage); return
+    coin = normalize_coin(args[1])
+    kind = esc(" ".join(args[2:]).upper()[:20])
+    if coin not in ("USDT_TRC20", "TRX") or amount <= 0:
+        await msg.answer("❌ Teminat sadece <b>USDT</b> veya <b>TRX</b> ile bırakılabilir.\n\n" + usage); return
+    if not msg.from_user.username:
+        await msg.answer("❌ Listeye girebilmek için Telegram <b>kullanıcı adınız</b> (@...) olmalı."); return
+    if await one("SELECT id FROM collateral WHERE user_id=?", (uid,)):
+        await msg.answer("❌ Zaten teminatınız var. Değişiklik için admin ile iletişime geçin."); return
+
+    prices = await get_prices()
+    price = 1.0 if coin == "USDT_TRC20" else prices.get(coin)
+    if not price:
+        await msg.answer("⚠️ Güncel fiyat alınamadı, biraz sonra tekrar deneyin."); return
+    usd = amount * price
+    if usd + 1e-9 < MIN_COLLATERAL_USD:
+        await msg.answer(f"❌ Minimum teminat <b>{MIN_COLLATERAL_USD:g}$</b>. Girdiğiniz tutar ≈ <b>{usd:.2f}$</b>.")
+        return
+    if not await sub_balance(uid, coin, amount):
+        await msg.answer(f"❌ Yetersiz bakiye. Mevcut: <b>{num(await get_balance(uid, coin))} {coin_display(coin)}</b>"); return
+    try:
+        await exe("INSERT INTO collateral(user_id,coin,amount,usd_value,kind) VALUES(?,?,?,?,?)", (uid, coin, amount, usd, kind))
+    except Exception:
+        await add_balance(uid, coin, amount)
+        await msg.answer("❌ Teminat kaydedilemedi."); return
+    await log_wallet_tx(uid, "collateral", coin, amount, note=f"Teminat {kind}")
+
+    await msg.answer(
+        f"✅ <b>Teminat Bırakıldı!</b>\n\n👤 {await get_username(uid)}\n"
+        f"💰 {num(amount)} {coin_display(coin)} (≈ {usd:.2f}$)\n🏷 Tür: <b>{kind}</b>\n"
+        f"🟢 Durum: Aktif — listeye eklendi.\n\n<i>/pasif ile yönlendirmeyi kapatabilirsiniz.</i>"
+    )
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, f"🛡 <b>Yeni Teminat</b>\n\n👤 {await get_username(uid)} (<code>{uid}</code>)\n"
+                                   f"💰 {num(amount)} {coin_display(coin)} (≈ {usd:.2f}$)\n🏷 Tür: {kind}")
+        except Exception: pass
+    await refresh_tlist(bot)
+
+async def _set_active(msg: Message, bot: Bot, active: int) -> None:
+    uid = msg.from_user.id
+    if not await one("SELECT id FROM collateral WHERE user_id=?", (uid,)):
+        await msg.answer("❌ Bu komut sadece <b>teminatlı</b> kullanıcılar içindir. Teminat için /teminat"); return
+    await exe("UPDATE collateral SET active=? WHERE user_id=?", (active, uid))
+    await msg.answer("🟢 <b>Aktif</b> oldunuz — yönlendirme açık, buton yeşil." if active
+                     else "🔴 <b>Pasif</b> oldunuz — yönlendirme kapalı, buton kırmızı.")
+    if is_group(msg):
+        try: await msg.delete()
+        except Exception: pass
+    await refresh_tlist(bot)
+
+@user_r.message(Command("aktif"))
+async def cmd_aktif(msg: Message, bot: Bot) -> None:
+    await _set_active(msg, bot, 1)
+
+@user_r.message(Command("pasif"))
+async def cmd_pasif(msg: Message, bot: Bot) -> None:
+    await _set_active(msg, bot, 0)
+
+# ═══════════════════════════════════════════════════════════
+#  /send  /gonder
 # ═══════════════════════════════════════════════════════════
 
 @user_r.message(Command("send", "gonder"))
-async def cmd_send(msg: Message, state: FSMContext, bot: Bot) -> None:
-    await ensure_user(msg.from_user)
-    uid = msg.from_user.id
-    u   = await one("SELECT is_banned FROM users WHERE user_id=?", (uid,))
-    if u and u["is_banned"]:
-        await msg.answer("🚫 Hesabınız yasaklandı.")
-        return
-
-    text    = msg.text or ""
-    mention = msg.entities and next(
-        (e for e in msg.entities if e.type in ("mention", "text_mention")), None
-    )
-
-    target_id   = None
-    target_name = None
-
-    if mention:
-        if mention.type == "text_mention":
-            target_id   = mention.user.id
-            target_name = mention.user.full_name
-            await ensure_user(mention.user)
-        elif mention.type == "mention":
-            uname = text[mention.offset+1:mention.offset+mention.length]
-            row   = await one("SELECT user_id, full_name, username FROM users WHERE username=?", (uname,))
-            if row:
-                target_id   = row["user_id"]
-                target_name = f"@{uname}"
-            else:
-                await msg.answer(
-                    f"❌ @{uname} bulunamadı.\n"
-                    "Karşı tarafın bota /start yazması gerekiyor."
-                )
-                return
-
-    args = text.split()[1:]
-    amount = None
-    coin   = None
-    for a in args:
-        if a.startswith("@"):
+async def cmd_send(msg: Message, bot: Bot) -> None:
+    uid, text = msg.from_user.id, msg.text or ""
+    target_id, target_name, span = await resolve_target(msg, text)
+    amount = coin = None
+    for m in re.finditer(r"\S+", text):
+        if m.start() == 0 or (span and span[0] <= m.start() < span[1]):
             continue
+        p = m.group()
         if amount is None:
             try:
-                amount = float(a.replace(",", "."))
-                continue
+                amount = float(p.replace(",", ".")); continue
             except ValueError:
                 pass
-        if coin is None:
-            nc = normalize_coin(a)
-            if nc in ("USDT_TRC20", "TRX", "ETH", "BTC"):
-                coin = nc
-                continue
-
-    if target_id and amount and coin:
-        await _do_send(msg, uid, target_id, target_name or str(target_id), coin, amount, bot)
-        return
-
-    await msg.answer(
-        "➡️ <b>Kripto Gönder</b>\n\n"
-        "Kullanım:\n"
-        "<code>/send @kullanici miktar COIN</code>\n\n"
-        "Örnekler:\n"
-        "<code>/send @kullanici 10 TRX</code>\n"
-        "<code>/send @kullanici 5 USDT</code>\n"
-        "<code>/send @kullanici 0.01 ETH</code>\n\n"
-        "Desteklenen coinler: USDT, TRX, ETH, BTC"
-    )
-
-@user_r.message(StateFilter(SendFSM.target))
-async def snd_target(msg: Message, state: FSMContext) -> None:
-    if msg.text.strip().lower() == "iptal":
-        await state.clear()
-        await msg.answer("❌ İptal edildi.")
-        return
-    uid = msg.from_user.id
-    mention = msg.entities and next(
-        (e for e in msg.entities if e.type in ("mention", "text_mention")), None
-    )
-    target_id   = None
-    target_name = None
-    if mention:
-        if mention.type == "text_mention":
-            target_id   = mention.user.id
-            target_name = mention.user.full_name
-        elif mention.type == "mention":
-            uname = msg.text[mention.offset+1:mention.offset+mention.length]
-            row   = await one("SELECT user_id, full_name FROM users WHERE username=?", (uname,))
-            if row:
-                target_id   = row["user_id"]
-                target_name = row["full_name"] or uname
-    if not target_id:
+        if coin is None and p.upper() in COINS:
+            coin = normalize_coin(p)
+    if span and target_id is None:
+        await msg.answer(f"❌ {esc(target_name)} bulunamadı.\nKarşı tarafın bota /start yazması gerekiyor."); return
+    if target_id and amount and amount > 0 and coin:
+        if target_id == uid:
+            await msg.answer("❌ Kendinize gönderemezsiniz!"); return
+        if not await sub_balance(uid, coin, amount):
+            await msg.answer(f"❌ Yetersiz bakiye. Mevcut: {num(await get_balance(uid, coin))} {coin_display(coin)}"); return
+        await add_balance(target_id, coin, amount)
+        await log_wallet_tx(uid, "send", coin, amount, counterpart=target_id)
+        await log_wallet_tx(target_id, "receive", coin, amount, counterpart=uid)
+        await msg.answer(f"✅ <b>Gönderim Başarılı!</b>\n\n➡️ {num(amount)} <b>{coin_display(coin)}</b>\nAlıcı: <b>{esc(target_name)}</b>")
         try:
-            target_id = int(msg.text.strip())
-        except ValueError:
-            await msg.answer("❌ Geçersiz. Kullanıcıyı etiketleyin veya ID girin:")
-            return
-    if target_id == uid:
-        await msg.answer("❌ Kendinize gönderemezsiniz!")
+            await bot.send_message(target_id, f"⬅️ <b>Kripto Aldınız!</b>\n\n{num(amount)} <b>{coin_display(coin)}</b>\n"
+                                   f"Gönderen: <b>{await get_username(uid)}</b>")
+        except Exception: pass
         return
-    await state.update_data(target_id=target_id, target_name=target_name or str(target_id))
-    await state.set_state(SendFSM.coin)
-    bals = await all_balances(uid)
-    if not bals:
-        await state.clear()
-        await msg.answer("💸 Bakiyeniz yok. Önce /yukle ile yükleyin.")
-        return
-    btns = [(f"{COIN_EMOJI.get(c,'💰')} {coin_display(c)} ({v:.4f})", f"snd_coin:{c}") for c, v in bals.items()]
-    rows = [btns[i:i+2] for i in range(0, len(btns), 2)]
-    await msg.answer(
-        f"➡️ Alıcı: <b>{target_name or target_id}</b>\n\nHangi coini göndermek istiyorsunuz?",
-        reply_markup=ikb(*rows)
-    )
-
-@user_r.callback_query(F.data.startswith("snd_coin:"), StateFilter(SendFSM.coin))
-async def snd_coin(call: CallbackQuery, state: FSMContext) -> None:
-    coin = call.data.split(":")[1]
-    uid  = call.from_user.id
-    bal  = await get_balance(uid, coin)
-    await state.update_data(coin=coin, bal=bal)
-    await state.set_state(SendFSM.amount)
-    await call.message.edit_text(
-        f"➡️ Coin: <b>{coin_display(coin)}</b>\n"
-        f"Bakiye: <b>{bal:.6f}</b>\n\n"
-        f"Göndermek istediğiniz miktarı yazın:"
-    )
-    await call.answer()
-
-@user_r.message(StateFilter(SendFSM.amount))
-async def snd_amount(msg: Message, state: FSMContext) -> None:
-    if msg.text.strip().lower() == "iptal":
-        await state.clear()
-        await msg.answer("❌ İptal edildi.")
-        return
-    data = await state.get_data()
-    try:
-        amount = float(msg.text.replace(",",".").strip())
-        if amount <= 0 or amount > data["bal"]:
-            raise ValueError
-    except ValueError:
-        await msg.answer(f"❌ Geçersiz miktar. Maks: {data['bal']:.6f}")
-        return
-    await state.update_data(amount=amount)
-    await state.set_state(SendFSM.confirm)
-    await msg.answer(
-        f"➡️ <b>Gönderim Onayı</b>\n\n"
-        f"Alıcı: <b>{data['target_name']}</b>\n"
-        f"Coin: <b>{coin_display(data['coin'])}</b>\n"
-        f"Miktar: <b>{amount:.6f}</b>\n\n"
-        f"Onaylıyor musunuz?",
-        reply_markup=ikb(
-            [("✅ Gönder", "snd_ok:yes")],
-            [("❌ İptal",   "snd_ok:no")]
-        )
-    )
-
-@user_r.callback_query(F.data.startswith("snd_ok:"), StateFilter(SendFSM.confirm))
-async def snd_ok(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
-    if call.data == "snd_ok:no":
-        await state.clear()
-        await call.message.edit_text("❌ İptal.")
-        await call.answer()
-        return
-    data = await state.get_data()
-    await state.clear()
-    uid = call.from_user.id
-    await _do_send(call.message, uid, data["target_id"], data["target_name"], data["coin"], data["amount"], bot)
-    await call.answer()
-
-async def _do_send(msg: Message, from_uid: int, to_uid: int, to_name: str,
-                   coin: str, amount: float, bot: Bot = None) -> None:
-    ok = await sub_balance(from_uid, coin, amount)
-    if not ok:
-        await msg.answer(f"❌ Yetersiz bakiye. Mevcut: {await get_balance(from_uid, coin):.6f} {coin_display(coin)}")
-        return
-    await add_balance(to_uid, coin, amount)
-    await log_wallet_tx(from_uid, "send",    coin, amount, counterpart=to_uid)
-    await log_wallet_tx(to_uid,   "receive", coin, amount, counterpart=from_uid)
-
-    sender_name = (await one("SELECT full_name FROM users WHERE user_id=?", (from_uid,)) or {}).get("full_name", str(from_uid))
-
-    await msg.answer(
-        f"✅ <b>Gönderim Başarılı!</b>\n\n"
-        f"➡️ {amount:.6f} <b>{coin_display(coin)}</b>\n"
-        f"Alıcı: <b>{to_name}</b>"
-    )
-    if bot:
-        try:
-            await bot.send_message(
-                to_uid,
-                f"⬅️ <b>Kripto Aldınız!</b>\n\n"
-                f"{amount:.6f} <b>{coin_display(coin)}</b>\n"
-                f"Gönderen: <b>{sender_name}</b>\n\n"
-                f"/bakiye ile görüntüleyebilirsiniz."
-            )
-        except Exception:
-            pass
-
-@user_r.callback_query(F.data == "close")
-async def close_cb(call: CallbackQuery) -> None:
-    try: await call.message.delete()
-    except: pass
-    await call.answer()
+    await msg.answer("➡️ <b>Kripto Gönder</b>\n\n<code>/send @kullanici miktar COIN</code>\n"
+                     "<i>Örnek: /send @kullanici 10 TRX</i>\n\nDesteklenen: USDT, TRX, ETH")
 
 # ═══════════════════════════════════════════════════════════
-#  ADMİN PANEL
+#  ADMİN PANELİ
 # ═══════════════════════════════════════════════════════════
+
+def admin_kb() -> InlineKeyboardMarkup:
+    return ikb(
+        [("📊 Anlaşmalar", "adm:deals"),      ("⚠️ Disputelar", "adm:disputes")],
+        [("💸 Bekleyen Çekimler", "adm:wds"), ("🛡 Teminatlar", "adm:tem")],
+        [("👛 Bakiyeler", "adm:wallets"),     ("👥 Kullanıcılar", "adm:users")],
+        [("➕ Bakiye Yükle", "adm:add_bal"),  ("💸 Fon Gönder", "adm:send")],
+        [("📢 Duyuru", "adm:broadcast"),      ("📈 İstatistik", "adm:stats")],
+        [("🎞 GIF Ayarla", "adm:gif"),        ("⚙️ Ayarlar", "adm:settings")],
+        home=True,
+    )
+
+ADMIN_HOME = (f"👑 <b>{BRAND} — Admin Paneli</b>\n\n"
+              "💡 <b>Hızlı komutlar:</b>\n"
+              "<code>/addbal @kullanici miktar coin</code>\n"
+              "<code>/grupayarla</code> — (resmi grupta) /tic ve /tlist grubunu ayarlar")
 
 @admin_r.message(Command("admin"))
 async def admin_cmd(msg: Message, state: FSMContext) -> None:
     if not is_admin(msg.from_user.id):
         await msg.answer("🚫 Yetkisiz!"); return
     await state.clear()
-    await msg.answer("👑 <b>Admin Paneli</b>", reply_markup=ikb(
-        [("📊 Anlaşmalar",      "adm:deals"),     ("⚠️ Disputelar",   "adm:disputes")],
-        [("💎 Kullanıcı Bak.",  "adm:wallets"),   ("💸 Fon Gönder",   "adm:send")],
-        [("➕ Bakiye Yükle",    "adm:add_bal"),   ("👥 Kullanıcılar", "adm:users")],
-        [("📢 Duyuru",          "adm:broadcast"), ("📈 İstatistikler","adm:stats")]
-    ))
-    await msg.answer(
-        "💡 <b>Hızlı Komutlar:</b>\n"
-        "<code>/addbal @kullanici miktar coin</code>\n"
-        "<i>Örnek: /addbal @ahmet 50 USDT</i>"
+    await msg.answer(ADMIN_HOME, reply_markup=admin_kb())
+
+@admin_r.message(Command("grupayarla"))
+async def cmd_grupayarla(msg: Message) -> None:
+    if not is_admin(msg.from_user.id): return
+    if not is_group(msg):
+        await msg.answer("⚠️ Bu komutu resmi grupta yazın."); return
+    await cfg_set("group_id", msg.chat.id)
+    await msg.answer(f"✅ Resmi grup ayarlandı: <code>{msg.chat.id}</code>\n/tic ve /tlist artık sadece burada çalışır.")
+
+@admin_r.callback_query(F.data == "adm:home")
+async def admin_home_cb(call: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(call.from_user.id):
+        await call.answer("🚫", show_alert=True); return
+    await state.clear()
+    await safe_edit(call, ADMIN_HOME, admin_kb())
+    await call.answer()
+
+def back_admin() -> InlineKeyboardMarkup:
+    return ikb([("⬅️ Admin Panel", "adm:home")])
+
+async def settings_content() -> Tuple[str, InlineKeyboardMarkup]:
+    gid = await get_group_id()
+    gif = await cfg_get("gif")
+    txt = (
+        "⚙️ <b>Bot Ayarları</b>\n\n"
+        f"👥 Resmi grup ID: <code>{gid or 'ayarlı değil'}</code>\n"
+        f"👤 İletişim admini: @{str(await cfg_get('contact_admin', CONTACT_ADMIN)).lstrip('@')}\n"
+        f"💬 Topluluk linki: {await community_link() or 'ayarlı değil'}\n"
+        f"🎞 Ana menü GIF: {'✅ ayarlı' if gif else '❌ yok'}"
     )
+    kb = ikb(
+        [("👥 Grup ID", "adm_set:group_id"), ("👤 İletişim Admini", "adm_set:contact_admin")],
+        [("💬 Topluluk Linki", "adm_set:community_link")],
+        [("🎞 GIF Ayarla", "adm:gif"), ("🗑 GIF Kaldır", "adm:gif_del")],
+        [("⬅️ Admin Panel", "adm:home")],
+    )
+    return txt, kb
 
 @admin_r.callback_query(F.data.startswith("adm:"))
 async def admin_cb(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
@@ -1373,72 +1423,89 @@ async def admin_cb(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         await call.answer("🚫", show_alert=True); return
     action = call.data.split(":")[1]
 
-    if action == "wallets":
+    if action == "settings":
+        t, k = await settings_content()
+        await safe_edit(call, t, k)
+
+    elif action == "gif":
+        await state.set_state(AdminFSM.gif)
+        await call.message.answer("🎞 <b>Ana menü GIF'i</b>\n\nYeni <b>GIF / animasyon / kısa video</b> gönderin.\n<i>Vazgeçmek için: iptal</i>")
+
+    elif action == "gif_del":
+        await cfg_del("gif")
+        await call.message.answer("🗑 GIF kaldırıldı. Ana menü sadece metin gösterecek.")
+
+    elif action == "wallets":
         rows = await many("SELECT coin, SUM(amount) total FROM balances GROUP BY coin")
-        if not rows: await call.message.answer("Kullanıcı bakiyesi yok.")
+        if not rows:
+            await call.message.answer("Kullanıcı bakiyesi yok.")
         else:
             txt = "👛 <b>Toplam Kullanıcı Bakiyeleri</b>\n\n"
             for r in rows:
-                txt += f"{COIN_EMOJI.get(r['coin'],'💰')} {coin_display(r['coin'])}: <b>{r['total']:.6f}</b>\n"
+                txt += f"{COIN_EMOJI.get(r['coin'], '💰')} {coin_display(r['coin'])}: <b>{num(r['total'])}</b>\n"
             await call.message.answer(txt)
 
     elif action == "deals":
         await call.message.answer("📊 <b>Filtre:</b>", reply_markup=ikb(
             [("🔐 Devam Eden", "adm_dl:confirmed"), ("✅ Tamamlandı", "adm_dl:released")],
-            [("❌ İptal",      "adm_dl:cancelled"), ("⚠️ Dispute",   "adm_dl:disputed")],
-            [("📋 Tümü",       "adm_dl:all")]
-        ))
+            [("❌ İptal", "adm_dl:cancelled"), ("⚠️ Dispute", "adm_dl:disputed")],
+            [("📋 Tümü", "adm_dl:all")]))
 
     elif action == "disputes":
-        deals = await many("SELECT * FROM deals WHERE status='disputed' ORDER BY created_at DESC")
+        deals = await many("SELECT * FROM deals WHERE status='disputed' ORDER BY id DESC")
         if not deals: await call.message.answer("✅ Dispute yok.")
         for d in deals:
-            buyer_name  = await get_username(d["buyer_id"])
-            seller_name = await get_username(d["seller_id"])
             await call.message.answer(
-                f"⚠️ <b>Dispute #{d['code']}</b>\n"
-                f"Alıcı: {buyer_name} | Satıcı: {seller_name}\n"
-                f"💰 {d['amount']} {coin_display(d['coin'])}\n"
-                f"📦 {d['description']}",
-                reply_markup=ikb(
-                    [("✅ Alıcı Haklı (İade)", f"adm_dis_buyer:{d['id']}")],
-                    [("✅ Satıcı Haklı (Öde)", f"adm_dis_seller:{d['id']}")]
-                )
-            )
+                f"⚠️ <b>Dispute #{d['code']}</b>\nAlıcı: {await get_username(d['buyer_id'])} | Satıcı: {await get_username(d['seller_id'])}\n"
+                f"💰 {num(d['amount'])} {coin_display(d['coin'])}\n📦 {esc(d['description'])}",
+                reply_markup=ikb([("✅ Alıcı Haklı (İade)", f"adm_dis_buyer:{d['id']}")],
+                                 [("✅ Satıcı Haklı (Öde)", f"adm_dis_seller:{d['id']}")]))
+
+    elif action == "wds":
+        wds = await many("SELECT * FROM withdrawals WHERE status='pending' ORDER BY id")
+        if not wds: await call.message.answer("✅ Bekleyen çekim yok.")
+        for w in wds:
+            await call.message.answer(
+                f"🚨 <b>Çekim #{w['id']}</b>\n👤 {await get_username(w['user_id'])} (<code>{w['user_id']}</code>)\n"
+                f"💰 {num(w['amount'])} {coin_display(w['coin'])} → net <b>{num(w['net'])}</b>\n"
+                f"📬 <code>{w['address']}</code>",
+                reply_markup=ikb([("✅ Onayla", f"wdadm_ok:{w['id']}"), ("❌ Reddet", f"wdadm_no:{w['id']}")]))
+
+    elif action == "tem":
+        rows = await many("SELECT * FROM collateral ORDER BY usd_value DESC")
+        if not rows: await call.message.answer("🛡 Teminat yok.")
+        for r in rows:
+            await call.message.answer(
+                f"🛡 {await get_username(r['user_id'])} (<code>{r['user_id']}</code>)\n"
+                f"💰 {num(r['amount'])} {coin_display(r['coin'])} (≈ {r['usd_value']:.2f}$) | {r['kind']} | "
+                f"{'🟢 aktif' if r['active'] else '🔴 pasif'}",
+                reply_markup=ikb([("↩️ Teminatı İade Et", f"adm_tem_iade:{r['user_id']}")]))
 
     elif action == "stats":
-        total      = await one("SELECT COUNT(*) c FROM deals")
-        released   = await one("SELECT COUNT(*) c FROM deals WHERE status='released'")
-        pending    = await one("SELECT COUNT(*) c FROM deals WHERE status='confirmed'")
-        disputed   = await one("SELECT COUNT(*) c FROM deals WHERE status='disputed'")
-        users      = await one("SELECT COUNT(*) c FROM users")
-        tx_count   = await one("SELECT COUNT(*) c FROM wallet_tx")
-        fee_earned = await one("SELECT COALESCE(SUM(amount),0) s FROM wallet_tx WHERE type='escrow_fee'")
+        c = lambda q: one(q)
+        total, rel = await c("SELECT COUNT(*) c FROM deals"), await c("SELECT COUNT(*) c FROM deals WHERE status='released'")
+        pend, dis = await c("SELECT COUNT(*) c FROM deals WHERE status='confirmed'"), await c("SELECT COUNT(*) c FROM deals WHERE status='disputed'")
+        users, txc = await c("SELECT COUNT(*) c FROM users"), await c("SELECT COUNT(*) c FROM wallet_tx")
+        wdp, tem = await c("SELECT COUNT(*) c FROM withdrawals WHERE status='pending'"), await c("SELECT COUNT(*) c FROM collateral")
+        fees = await many("SELECT coin, SUM(amount) s FROM wallet_tx WHERE type='escrow_fee' GROUP BY coin")
+        fee_txt = ", ".join(f"{num(f['s'])} {coin_display(f['coin'])}" for f in fees) or "0"
         await call.message.answer(
-            f"📈 <b>İstatistikler</b>\n\n"
-            f"👥 Kullanıcı: {users['c']}\n"
-            f"📋 Toplam Anlaşma: {total['c']}\n"
-            f"🔐 Devam Eden: {pending['c']} | ✅ Tamamlanan: {released['c']}\n"
-            f"⚠️ Dispute: {disputed['c']}\n"
-            f"💸 Toplam Komisyon: {fee_earned['s']:.6f}\n"
-            f"🔄 Cüzdan İşlemi: {tx_count['c']}"
-        )
+            f"📈 <b>İstatistikler</b>\n\n👥 Kullanıcı: {users['c']}\n📋 Anlaşma: {total['c']}\n"
+            f"🔐 Devam: {pend['c']} | ✅ Biten: {rel['c']} | ⚠️ Dispute: {dis['c']}\n"
+            f"💸 Bekleyen çekim: {wdp['c']}\n🛡 Teminatlı: {tem['c']}\n"
+            f"💰 Escrow komisyonu: {fee_txt}\n🔄 Cüzdan işlemi: {txc['c']}")
 
     elif action == "broadcast":
         await state.set_state(AdminFSM.broadcast)
-        await call.message.answer("📢 Mesajı yazın:")
+        await call.message.answer("📢 Duyuru mesajını yazın:")
 
     elif action == "users":
         users = await many("SELECT * FROM users ORDER BY created_at DESC LIMIT 20")
-        txt   = "👥 <b>Son 20 Kullanıcı</b>\n\n"
-        btns  = []
+        txt, btns = "👥 <b>Son 20 Kullanıcı</b>\n\n", []
         for u in users:
-            st = "🚫" if u["is_banned"] else "✅"
-            txt += f"{st} {u['full_name'] or 'İsimsiz'} | <code>{u['user_id']}</code>\n"
-            if u["is_banned"]:
-                btns.append([(f"🔓 {u['user_id']}", f"adm_unban:{u['user_id']}")])
-            else:
-                btns.append([(f"🚫 {u['user_id']}", f"adm_ban:{u['user_id']}")])
+            txt += f"{'🚫' if u['is_banned'] else '✅'} {esc(u['full_name'] or 'İsimsiz')} | <code>{u['user_id']}</code>\n"
+            btns.append([(f"🔓 {u['user_id']}", f"adm_unban:{u['user_id']}")] if u["is_banned"]
+                        else [(f"🚫 {u['user_id']}", f"adm_ban:{u['user_id']}")])
         await call.message.answer(txt, reply_markup=ikb(*btns) if btns else None)
 
     elif action == "send":
@@ -1447,240 +1514,282 @@ async def admin_cb(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
 
     elif action == "add_bal":
         await state.set_state(AdminFSM.add_bal_uid)
-        await call.message.answer(
-            "➕ <b>Kullanıcıya Bakiye Yükle</b>\n\n"
-            "Kullanıcının <b>Telegram ID</b>'sini veya <b>@kullanıcıadı</b>'nı girin:"
-        )
+        await call.message.answer("➕ <b>Bakiye Yükle</b>\n\nKullanıcının <b>Telegram ID</b>'sini veya <b>@kullanıcıadı</b>'nı girin:")
 
     await call.answer()
 
+# ── Ayar değiştirme ──
+SET_PROMPTS = {
+    "group_id": "👥 Resmi grup ID'sini yazın (veya grupta /grupayarla kullanın):",
+    "contact_admin": "👤 İletişim admini kullanıcı adını yazın (örn: AhpabDestek):",
+    "community_link": "💬 Topluluk grup linkini yazın (https://t.me/...):",
+}
+
+@admin_r.callback_query(F.data.startswith("adm_set:"))
+async def adm_set_cb(call: CallbackQuery, state: FSMContext) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    key = call.data.split(":")[1]
+    await state.set_state(AdminFSM.set_value)
+    await state.update_data(key=key)
+    await call.message.answer(SET_PROMPTS[key] + "\n<i>Vazgeçmek için: iptal</i>")
+    await call.answer()
+
+@admin_r.message(StateFilter(AdminFSM.set_value), F.text)
+async def adm_set_value(msg: Message, state: FSMContext) -> None:
+    if not is_admin(msg.from_user.id): return
+    key, val = (await state.get_data())["key"], msg.text.strip()
+    if val.lower() == "iptal":
+        await state.clear(); await msg.answer("❌ İptal."); return
+    try:
+        if key == "group_id": val = int(val)
+        elif key == "contact_admin": val = val.lstrip("@").replace("https://t.me/", "")
+        elif key == "community_link":
+            if not val.startswith("http"): raise ValueError
+    except ValueError:
+        await msg.answer("❌ Geçersiz değer, tekrar deneyin:"); return
+    await cfg_set(key, val)
+    await state.clear()
+    t, k = await settings_content()
+    await msg.answer("✅ Kaydedildi.\n\n" + t, reply_markup=k)
+
+@admin_r.message(StateFilter(AdminFSM.gif), F.animation | F.video | F.document)
+async def adm_gif_receive(msg: Message, state: FSMContext, bot: Bot) -> None:
+    if not is_admin(msg.from_user.id): return
+    if msg.animation:   data = {"id": msg.animation.file_id, "type": "animation"}
+    elif msg.video:     data = {"id": msg.video.file_id, "type": "video"}
+    else:               data = {"id": msg.document.file_id, "type": "animation"}
+    await cfg_set("gif", data)
+    await state.clear()
+    await msg.answer("✅ <b>GIF kaydedildi!</b> Ana menü önizlemesi:")
+    await send_main(bot, msg.chat.id, msg.from_user.id)
+
+@admin_r.message(StateFilter(AdminFSM.gif), F.text)
+async def adm_gif_text(msg: Message, state: FSMContext) -> None:
+    if not is_admin(msg.from_user.id): return
+    if msg.text.strip().lower() == "iptal":
+        await state.clear(); await msg.answer("❌ İptal.")
+    else:
+        await msg.answer("❌ Lütfen bir GIF/animasyon/video gönderin ya da <b>iptal</b> yazın.")
+
+# ── Anlaşma yönetimi ──
 @admin_r.callback_query(F.data.startswith("adm_dl:"))
 async def adm_deal_list(call: CallbackQuery) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
     status = call.data.split(":")[1]
-    q = "SELECT * FROM deals ORDER BY created_at DESC LIMIT 15" if status == "all" \
-        else "SELECT * FROM deals WHERE status=? ORDER BY created_at DESC LIMIT 15"
-    deals = await many(q) if status == "all" else await many(q, (status,))
+    deals = await many("SELECT * FROM deals ORDER BY id DESC LIMIT 15") if status == "all" \
+        else await many("SELECT * FROM deals WHERE status=? ORDER BY id DESC LIMIT 15", (status,))
     if not deals: await call.message.answer("📭 Yok.")
     for d in deals:
-        buyer_name  = await get_username(d["buyer_id"])
-        seller_name = await get_username(d["seller_id"])
-        status_e    = STATUS_EMOJI.get(d["status"],"❓")
         await call.message.answer(
-            f"{status_e} <b>#{d['code']}</b>\n"
-            f"Alıcı: {buyer_name} | Satıcı: {seller_name}\n"
-            f"💰 {d['amount']} {coin_display(d['coin'])}\n"
-            f"📦 {d['description']}\n"
-            f"🕐 {d['created_at'][:16]}",
-            reply_markup=ikb([("🔧 Yönet", f"adm_mgmt:{d['id']}")])
-        )
+            f"{STATUS_EMOJI.get(d['status'], '❓')} <b>#{d['code']}</b>\n"
+            f"Alıcı: {await get_username(d['buyer_id'])} | Satıcı: {await get_username(d['seller_id'])}\n"
+            f"💰 {num(d['amount'])} {coin_display(d['coin'])}\n📦 {esc(d['description'])}\n🕐 {d['created_at'][:16]}",
+            reply_markup=ikb([("🔧 Yönet", f"adm_mgmt:{d['id']}")]))
     await call.answer()
 
 @admin_r.callback_query(F.data.startswith("adm_mgmt:"))
-async def adm_mgmt(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
+async def adm_mgmt(call: CallbackQuery) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
     did = int(call.data.split(":")[1])
-    d   = await one("SELECT * FROM deals WHERE id=?", (did,))
-    if not d: await call.answer("Yok",show_alert=True); return
+    d = await one("SELECT * FROM deals WHERE id=?", (did,))
+    if not d: await call.answer("Yok", show_alert=True); return
     btns = []
     if d["status"] == "confirmed":
-        btns.append([("✅ Zorla Onayla (Satıcıya öde)", f"adm_force_ok:{did}")])
-        btns.append([("❌ İptal Et (Alıcıya iade)",     f"adm_force_cancel:{did}")])
-        btns.append([("⚠️ Dispute Aç",                  f"adm_force_dispute:{did}")])
-    buyer_name  = await get_username(d["buyer_id"])
-    seller_name = await get_username(d["seller_id"])
+        btns = [[("✅ Zorla Onayla (Satıcıya öde)", f"adm_force_ok:{did}")],
+                [("❌ İptal Et (Alıcıya iade)", f"adm_force_cancel:{did}")],
+                [("⚠️ Dispute Aç", f"adm_force_dispute:{did}")]]
     await call.message.answer(
-        f"🔧 <b>Yönet #{d['code']}</b>\n"
-        f"Alıcı: {buyer_name} | Satıcı: {seller_name}\n"
-        f"💰 {d['amount']} {coin_display(d['coin'])} | {d['status']}",
-        reply_markup=ikb(*btns) if btns else None
-    )
+        f"🔧 <b>Yönet #{d['code']}</b>\nAlıcı: {await get_username(d['buyer_id'])} | Satıcı: {await get_username(d['seller_id'])}\n"
+        f"💰 {num(d['amount'])} {coin_display(d['coin'])} | {d['status']}",
+        reply_markup=ikb(*btns) if btns else None)
     await call.answer()
 
 @admin_r.callback_query(F.data.startswith("adm_force_ok:"))
 async def adm_force_ok(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
-    did = int(call.data.split(":")[1])
-    d   = await one("SELECT * FROM deals WHERE id=?", (did,))
-    if not d: return
-    fee = round(d["amount"] * FEE_PERCENT / 100, 8)
-    net = round(d["amount"] - fee, 8)
-    await add_balance(d["seller_id"], d["coin"], net)
-    await log_wallet_tx(d["seller_id"], "escrow_out", d["coin"], net, counterpart=d["buyer_id"], note=f"Admin onay #{d['code']}")
-    await log_wallet_tx(d["buyer_id"],  "escrow_fee", d["coin"], fee, note=f"Komisyon #{d['code']}")
-    await exe("UPDATE deals SET status='released' WHERE id=?", (did,))
-    try: await call.message.edit_text(f"✅ #{d['code']} onaylandı. {net:.6f} {coin_display(d['coin'])} satıcıya eklendi.")
-    except: pass
-    try:
-        await bot.send_message(d["seller_id"],
-            f"🎉 <b>Hakediş Ödendi (Admin Onayı)!</b>\n\n"
-            f"Anlaşma: #{d['code']}\n💰 {net:.6f} {coin_display(d['coin'])}\n/bakiye ile görüntüleyin.")
-    except: pass
-    try:
-        await bot.send_message(d["buyer_id"],
-            f"✅ Anlaşma #{d['code']} admin tarafından onaylandı.")
-    except: pass
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    res = await release_deal(int(call.data.split(":")[1]), ("confirmed", "disputed"))
+    if not res: await call.answer("Zaten işlenmiş.", show_alert=True); return
+    cd = coin_display(res["coin"])
+    try: await call.message.edit_text(f"✅ #{res['code']} onaylandı. {num(res['net'])} {cd} satıcıya eklendi.")
+    except Exception: pass
+    try: await bot.send_message(res["seller_id"], f"🎉 <b>Hakediş Ödendi (Admin Onayı)!</b>\n\nAnlaşma: #{res['code']}\n💰 {num(res['net'])} {cd}")
+    except Exception: pass
+    try: await bot.send_message(res["buyer_id"], f"✅ Anlaşma #{res['code']} admin tarafından onaylandı.")
+    except Exception: pass
     await call.answer()
 
 @admin_r.callback_query(F.data.startswith("adm_force_cancel:"))
 async def adm_force_cancel(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
-    did = int(call.data.split(":")[1])
-    d   = await one("SELECT * FROM deals WHERE id=?", (did,))
-    if not d: return
-    await add_balance(d["buyer_id"], d["coin"], d["amount"])
-    await log_wallet_tx(d["buyer_id"], "escrow_refund", d["coin"], d["amount"], note=f"Admin iptal #{d['code']}")
-    await exe("UPDATE deals SET status='cancelled' WHERE id=?", (did,))
-    try: await call.message.edit_text(f"❌ #{d['code']} iptal. {d['amount']} {coin_display(d['coin'])} alıcıya iade.")
-    except: pass
-    for uid in [d["buyer_id"], d["seller_id"]]:
-        try: await bot.send_message(uid, f"❌ Anlaşma #{d['code']} admin tarafından iptal edildi.")
-        except: pass
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    d = await refund_deal(int(call.data.split(":")[1]), ("confirmed", "disputed"), "Admin iptal")
+    if not d: await call.answer("Zaten işlenmiş.", show_alert=True); return
+    try: await call.message.edit_text(f"❌ #{d['code']} iptal. {num(d['amount'])} {coin_display(d['coin'])} alıcıya iade.")
+    except Exception: pass
+    for u in (d["buyer_id"], d["seller_id"]):
+        try: await bot.send_message(u, f"❌ Anlaşma #{d['code']} admin tarafından iptal edildi.")
+        except Exception: pass
     await call.answer()
 
 @admin_r.callback_query(F.data.startswith("adm_force_dispute:"))
-async def adm_force_dispute(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
-    did = int(call.data.split(":")[1])
-    await exe("UPDATE deals SET status='disputed' WHERE id=?", (did,))
+async def adm_force_dispute(call: CallbackQuery) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    await exec_count("UPDATE deals SET status='disputed' WHERE id=? AND status='confirmed'", (int(call.data.split(":")[1]),))
     try: await call.message.edit_text("⚠️ Dispute işaretlendi.")
-    except: pass
+    except Exception: pass
     await call.answer()
 
 @admin_r.callback_query(F.data.startswith("adm_dis_buyer:"))
 async def adm_dis_buyer(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
-    did = int(call.data.split(":")[1])
-    d   = await one("SELECT * FROM deals WHERE id=?", (did,))
-    await add_balance(d["buyer_id"], d["coin"], d["amount"])
-    await log_wallet_tx(d["buyer_id"], "escrow_refund", d["coin"], d["amount"], note=f"Dispute iade #{d['code']}")
-    await exe("UPDATE deals SET status='cancelled' WHERE id=?", (did,))
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    d = await refund_deal(int(call.data.split(":")[1]), ("disputed",), "Dispute iade")
+    if not d: await call.answer("Zaten işlenmiş.", show_alert=True); return
     try: await bot.send_message(d["buyer_id"], f"✅ Dispute: Haklı bulundunuz. #{d['code']} iade edildi.")
-    except: pass
+    except Exception: pass
     try: await bot.send_message(d["seller_id"], f"⚠️ Dispute: Alıcı haklı bulundu. #{d['code']}")
-    except: pass
+    except Exception: pass
     try: await call.message.edit_text("✅ Alıcı lehine çözüldü.")
-    except: pass
+    except Exception: pass
     await call.answer()
 
 @admin_r.callback_query(F.data.startswith("adm_dis_seller:"))
 async def adm_dis_seller(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
-    did = int(call.data.split(":")[1])
-    d   = await one("SELECT * FROM deals WHERE id=?", (did,))
-    fee = round(d["amount"] * FEE_PERCENT / 100, 8)
-    net = round(d["amount"] - fee, 8)
-    await add_balance(d["seller_id"], d["coin"], net)
-    await log_wallet_tx(d["seller_id"], "escrow_out", d["coin"], net, note=f"Dispute karar #{d['code']}")
-    await log_wallet_tx(d["buyer_id"],  "escrow_fee", d["coin"], fee, note=f"Komisyon #{d['code']}")
-    await exe("UPDATE deals SET status='released' WHERE id=?", (did,))
-    try: await bot.send_message(d["seller_id"], f"✅ Dispute: Haklı bulundunuz! {net:.6f} {coin_display(d['coin'])} bakiyenize eklendi.")
-    except: pass
-    try: await bot.send_message(d["buyer_id"], f"⚠️ Dispute: Satıcı haklı bulundu. #{d['code']}")
-    except: pass
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    res = await release_deal(int(call.data.split(":")[1]), ("disputed",))
+    if not res: await call.answer("Zaten işlenmiş.", show_alert=True); return
+    try: await bot.send_message(res["seller_id"], f"✅ Dispute: Haklı bulundunuz! {num(res['net'])} {coin_display(res['coin'])} bakiyenize eklendi.")
+    except Exception: pass
+    try: await bot.send_message(res["buyer_id"], f"⚠️ Dispute: Satıcı haklı bulundu. #{res['code']}")
+    except Exception: pass
     try: await call.message.edit_text("✅ Satıcı lehine çözüldü.")
-    except: pass
+    except Exception: pass
     await call.answer()
 
-@admin_r.callback_query(F.data.startswith("adm_manual_wd:"))
-async def adm_manual_wd(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
-    parts  = call.data.split(":")
-    uid    = int(parts[1])
-    coin   = parts[2]
-    amount = float(parts[3])
-    addr   = parts[4]
-    await call.message.answer(f"⏳ Manuel çekim: {amount} {coin_display(coin)} → {addr}")
-    tx = await master_send(coin, addr, amount)
+# ── Çekim onay / red ──
+@admin_r.callback_query(F.data.startswith("wdadm_ok:"))
+async def wdadm_ok(call: CallbackQuery, bot: Bot) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    wid = int(call.data.split(":")[1])
+    if not await exec_count("UPDATE withdrawals SET status='processing' WHERE id=? AND status='pending'", (wid,)):
+        await call.answer("Bu talep zaten işlenmiş.", show_alert=True); return
+    w = await one("SELECT * FROM withdrawals WHERE id=?", (wid,))
+    await call.answer("⏳ Gönderiliyor...")
+    try: await call.message.edit_text(f"⏳ <b>Çekim #{wid}</b> gönderiliyor... ({num(w['net'])} {coin_display(w['coin'])})")
+    except Exception: pass
+
+    tx = await master_send(w["coin"], w["address"], w["net"])
     if tx:
-        await log_wallet_tx(uid, "withdraw", coin, amount, tx_hash=tx, note=f"Admin manuel → {addr}")
-        await call.message.answer(f"✅ Gönderildi! TX: <code>{tx}</code>")
-        try: await bot.send_message(uid, f"✅ Çekim tamamlandı!\n{amount} {coin_display(coin)} → <code>{addr}</code>\nTX: <code>{tx}</code>")
-        except: pass
+        await exe("UPDATE withdrawals SET status='approved', tx_hash=? WHERE id=?", (tx, wid))
+        await log_wallet_tx(w["user_id"], "withdraw", w["coin"], w["amount"], fee=w["fee"], tx_hash=tx, note=f"→ {w['address']}")
+        try: await call.message.edit_text(f"✅ <b>Çekim #{wid} onaylandı</b>\nTX: <code>{tx}</code>")
+        except Exception: pass
+        try:
+            await bot.send_message(
+                w["user_id"],
+                f"✅ <b>Çekiminiz Onaylandı!</b>\n\n🧾 Talep: #{wid}\n"
+                f"💰 Gönderilen: <b>{num(w['net'])} {coin_display(w['coin'])}</b>\n"
+                f"📬 Adres: <code>{w['address']}</code>\n🔗 TX: <code>{tx}</code>\n\n"
+                f"⏱ Çekiminiz ağda göründükten 30 saniye sonra onaylanır.",
+                reply_markup=ikb(home=True))
+        except Exception: pass
     else:
-        await call.message.answer("❌ Gönderim başarısız. Manuel işlem gerekiyor.")
+        await exe("UPDATE withdrawals SET status='pending' WHERE id=?", (wid,))
+        try:
+            await call.message.edit_text(
+                f"🚨 <b>Çekim #{wid} gönderilemedi!</b> (gas/bakiye/ağ sorunu olabilir)\n"
+                f"💰 {num(w['net'])} {coin_display(w['coin'])} → <code>{w['address']}</code>\n\nTekrar deneyin veya reddedip iade edin.",
+                reply_markup=ikb([("🔁 Tekrar Dene", f"wdadm_ok:{wid}"), ("❌ Reddet / İade", f"wdadm_no:{wid}")]))
+        except Exception: pass
+
+@admin_r.callback_query(F.data.startswith("wdadm_no:"))
+async def wdadm_no(call: CallbackQuery, bot: Bot) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    wid = int(call.data.split(":")[1])
+    if not await exec_count("UPDATE withdrawals SET status='rejected' WHERE id=? AND status='pending'", (wid,)):
+        await call.answer("Bu talep zaten işlenmiş.", show_alert=True); return
+    w = await one("SELECT * FROM withdrawals WHERE id=?", (wid,))
+    await add_balance(w["user_id"], w["coin"], w["amount"])
+    await log_wallet_tx(w["user_id"], "withdraw_refund", w["coin"], w["amount"], note=f"Reddedilen çekim #{wid}")
+    try: await call.message.edit_text(f"❌ <b>Çekim #{wid} reddedildi</b> — {num(w['amount'])} {coin_display(w['coin'])} iade edildi.")
+    except Exception: pass
+    try:
+        await bot.send_message(w["user_id"], f"❌ <b>Çekim talebiniz (#{wid}) reddedildi.</b>\n\n"
+                               f"💰 {num(w['amount'])} {coin_display(w['coin'])} bakiyenize iade edildi.\n"
+                               f"Detay için admin ile iletişime geçebilirsiniz.", reply_markup=ikb(home=True))
+    except Exception: pass
     await call.answer()
 
-@admin_r.message(StateFilter(AdminFSM.send_to))
+@admin_r.callback_query(F.data.startswith("adm_tem_iade:"))
+async def adm_tem_iade(call: CallbackQuery, bot: Bot) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    uid = int(call.data.split(":")[1])
+    r = await one("SELECT * FROM collateral WHERE user_id=?", (uid,))
+    if not r or not await exec_count("DELETE FROM collateral WHERE user_id=?", (uid,)):
+        await call.answer("Teminat yok.", show_alert=True); return
+    await add_balance(uid, r["coin"], r["amount"])
+    await log_wallet_tx(uid, "collateral_refund", r["coin"], r["amount"], note="Teminat iadesi")
+    try: await call.message.edit_text(f"↩️ {num(r['amount'])} {coin_display(r['coin'])} teminat iade edildi ({uid}).")
+    except Exception: pass
+    try: await bot.send_message(uid, f"↩️ Teminatınız iade edildi: <b>{num(r['amount'])} {coin_display(r['coin'])}</b>. Listeden çıkarıldınız.")
+    except Exception: pass
+    await refresh_tlist(bot)
+    await call.answer()
+
+# ── Fon gönder / duyuru / bakiye yükle / ban ──
+@admin_r.message(StateFilter(AdminFSM.send_to), F.text)
 async def adm_send_to(msg: Message, state: FSMContext) -> None:
     if not is_admin(msg.from_user.id): return
     await state.update_data(send_to=msg.text.strip())
     await state.set_state(AdminFSM.send_amt)
     await msg.answer("💰 Coin:Miktar (örnek: USDT_TRC20:10.5):")
 
-@admin_r.message(StateFilter(AdminFSM.send_amt))
+@admin_r.message(StateFilter(AdminFSM.send_amt), F.text)
 async def adm_send_amt(msg: Message, state: FSMContext) -> None:
     if not is_admin(msg.from_user.id): return
     try:
         coin_str, amt_str = msg.text.strip().split(":")
-        coin   = normalize_coin(coin_str.strip())
-        amount = float(amt_str.strip())
-    except:
-        await msg.answer("❌ Format: USDT_TRC20:10.5")
-        return
+        coin, amount = normalize_coin(coin_str.strip()), float(amt_str.strip())
+    except Exception:
+        await msg.answer("❌ Format: USDT_TRC20:10.5"); return
     data = await state.get_data()
     await state.clear()
     await msg.answer(f"⏳ {amount} {coin_display(coin)} → {data['send_to']} gönderiliyor...")
     tx = await master_send(coin, data["send_to"], amount)
-    if tx:
-        await msg.answer(f"✅ TX: <code>{tx}</code>")
-    else:
-        await msg.answer("❌ Gönderim başarısız!")
+    await msg.answer(f"✅ TX: <code>{tx}</code>" if tx else "❌ Gönderim başarısız!")
 
-@admin_r.message(StateFilter(AdminFSM.broadcast))
+@admin_r.message(StateFilter(AdminFSM.broadcast), F.text)
 async def adm_broadcast(msg: Message, state: FSMContext, bot: Bot) -> None:
     if not is_admin(msg.from_user.id): return
     await state.clear()
     users = await many("SELECT user_id FROM users WHERE is_banned=0")
     ok = fail = 0
     for u in users:
-        try: await bot.send_message(u["user_id"], f"📢 <b>Duyuru:</b>\n\n{msg.text}"); ok+=1
-        except: fail+=1
+        try:
+            await bot.send_message(u["user_id"], f"📢 <b>Duyuru:</b>\n\n{esc(msg.text)}"); ok += 1
+        except Exception:
+            fail += 1
         await asyncio.sleep(0.05)
     await msg.answer(f"📢 Tamamlandı! ✅{ok} ❌{fail}")
 
-@admin_r.message(StateFilter(AdminFSM.add_bal_uid))
+@admin_r.message(StateFilter(AdminFSM.add_bal_uid), F.text)
 async def adm_add_bal_uid(msg: Message, state: FSMContext) -> None:
     if not is_admin(msg.from_user.id): return
     text = msg.text.strip()
     if text.lower() == "iptal":
         await state.clear(); await msg.answer("❌ İptal."); return
-
     target_id = None
-    mention = msg.entities and next(
-        (e for e in msg.entities if e.type in ("mention", "text_mention")), None
-    )
-    if mention:
-        if mention.type == "text_mention":
-            target_id = mention.user.id
-        elif mention.type == "mention":
-            uname = text[mention.offset+1:mention.offset+mention.length]
-            row   = await one("SELECT user_id FROM users WHERE username=?", (uname,))
-            if row: target_id = row["user_id"]
-    elif text.startswith("@"):
-        row = await one("SELECT user_id FROM users WHERE username=?", (text[1:],))
-        if row: target_id = row["user_id"]
+    if text.startswith("@"):
+        row = await one("SELECT user_id FROM users WHERE LOWER(username)=LOWER(?)", (text[1:],))
+        target_id = row["user_id"] if row else None
     else:
         try: target_id = int(text)
         except ValueError: pass
-
     if not target_id:
         await msg.answer("❌ Kullanıcı bulunamadı. ID veya @kullanıcıadı girin:"); return
-
-    u = await one("SELECT user_id FROM users WHERE user_id=?", (target_id,))
-    if not u:
-        await exe("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (target_id,))
-
+    await exe("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (target_id,))
     await state.update_data(target_id=target_id)
     await state.set_state(AdminFSM.add_bal_coin)
-    await msg.answer(
-        f"✅ Kullanıcı: <code>{target_id}</code>\n\n"
-        f"Hangi coinden yüklemek istiyorsunuz?",
-        reply_markup=ikb(
-            [("💎 USDT TRC20", "adm_bal_coin:USDT_TRC20"), ("⚡ TRX", "adm_bal_coin:TRX")],
-            [("🔷 ETH",        "adm_bal_coin:ETH"),         ("₿ BTC",  "adm_bal_coin:BTC")]
-        )
-    )
+    await msg.answer(f"✅ Kullanıcı: <code>{target_id}</code>\n\nHangi coin?", reply_markup=ikb(
+        [("💎 USDT TRC20", "adm_bal_coin:USDT_TRC20"), ("⚡ TRX", "adm_bal_coin:TRX")], [("🔷 ETH", "adm_bal_coin:ETH")]))
 
 @admin_r.callback_query(F.data.startswith("adm_bal_coin:"), StateFilter(AdminFSM.add_bal_coin))
 async def adm_add_bal_coin(call: CallbackQuery, state: FSMContext) -> None:
@@ -1689,14 +1798,20 @@ async def adm_add_bal_coin(call: CallbackQuery, state: FSMContext) -> None:
     await state.update_data(coin=coin)
     await state.set_state(AdminFSM.add_bal_amt)
     data = await state.get_data()
-    await call.message.edit_text(
-        f"✅ Coin: <b>{coin_display(coin)}</b>\n"
-        f"Kullanıcı: <code>{data['target_id']}</code>\n\n"
-        f"Yüklenecek miktarı girin:"
-    )
+    await call.message.edit_text(f"✅ Coin: <b>{coin_display(coin)}</b>\nKullanıcı: <code>{data['target_id']}</code>\n\nMiktarı girin:")
     await call.answer()
 
-@admin_r.message(StateFilter(AdminFSM.add_bal_amt))
+async def _credit_by_admin(bot: Bot, admin_id: int, target_id: int, coin: str, amount: float) -> str:
+    new_bal = await add_balance(target_id, coin, amount)
+    await log_wallet_tx(target_id, "deposit", coin, amount, note=f"Admin yükledi ({admin_id})")
+    try:
+        await bot.send_message(target_id, f"📥 <b>Bakiyenize Yükleme Yapıldı!</b>\n\n💰 +{num(amount)} <b>{coin_display(coin)}</b>\n"
+                               f"📊 Yeni bakiye: <b>{num(new_bal)} {coin_display(coin)}</b>")
+    except Exception: pass
+    return (f"✅ <b>Bakiye Yüklendi!</b>\n\n👤 <code>{target_id}</code>\n💰 +{num(amount)} {coin_display(coin)}\n"
+            f"📊 Yeni bakiye: <b>{num(new_bal)} {coin_display(coin)}</b>")
+
+@admin_r.message(StateFilter(AdminFSM.add_bal_amt), F.text)
 async def adm_add_bal_amt(msg: Message, state: FSMContext, bot: Bot) -> None:
     if not is_admin(msg.from_user.id): return
     if msg.text.strip().lower() == "iptal":
@@ -1706,260 +1821,138 @@ async def adm_add_bal_amt(msg: Message, state: FSMContext, bot: Bot) -> None:
         if amount <= 0: raise ValueError
     except ValueError:
         await msg.answer("❌ Geçersiz miktar. Pozitif sayı girin:"); return
-
     data = await state.get_data()
     await state.clear()
-
-    target_id = data["target_id"]
-    coin      = data["coin"]
-
-    new_bal = await add_balance(target_id, coin, amount)
-    await log_wallet_tx(target_id, "deposit", coin, amount, note="Admin tarafından yüklendi")
-
-    await msg.answer(
-        f"✅ <b>Bakiye Yüklendi!</b>\n\n"
-        f"👤 Kullanıcı: <code>{target_id}</code>\n"
-        f"💰 Yüklenen: <b>+{amount} {coin_display(coin)}</b>\n"
-        f"📊 Yeni bakiye: <b>{new_bal:.6f} {coin_display(coin)}</b>"
-    )
-
-    try:
-        await bot.send_message(
-            target_id,
-            f"📥 <b>Bakiyenize Yükleme Yapıldı!</b>\n\n"
-            f"💰 +{amount} <b>{coin_display(coin)}</b>\n"
-            f"📊 Yeni bakiye: <b>{new_bal:.6f} {coin_display(coin)}</b>\n\n"
-            f"/bakiye ile görüntüleyebilirsiniz."
-        )
-    except Exception:
-        pass
-
-@admin_r.callback_query(F.data.startswith("adm_ban:"))
-async def adm_ban(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
-    uid = int(call.data.split(":")[1])
-    await exe("UPDATE users SET is_banned=1 WHERE user_id=?", (uid,))
-    try: await bot.send_message(uid, "🚫 Hesabınız yasaklandı.")
-    except: pass
-    await call.answer(f"🚫 {uid} yasaklandı", show_alert=True)
-
-@admin_r.callback_query(F.data.startswith("adm_unban:"))
-async def adm_unban(call: CallbackQuery, bot: Bot) -> None:
-    if not is_admin(call.from_user.id): await call.answer("🚫",show_alert=True); return
-    uid = int(call.data.split(":")[1])
-    await exe("UPDATE users SET is_banned=0 WHERE user_id=?", (uid,))
-    try: await bot.send_message(uid, "✅ Yasağınız kaldırıldı.")
-    except: pass
-    await call.answer(f"✅ {uid} yasak kaldırıldı", show_alert=True)
+    await msg.answer(await _credit_by_admin(bot, msg.from_user.id, data["target_id"], data["coin"], amount))
 
 @admin_r.message(Command("addbal"))
 async def cmd_addbal(msg: Message, bot: Bot) -> None:
     if not is_admin(msg.from_user.id):
-        await msg.answer("🚫 Yetkisiz!")
-        return
-
-    text  = msg.text or ""
-    parts = text.split()
-
-    mention = msg.entities and next(
-        (e for e in msg.entities if e.type in ("mention", "text_mention")), None
-    )
-
-    target_id = None
-    amount    = None
-    coin      = None
-
-    if mention:
-        if mention.type == "text_mention":
-            target_id = mention.user.id
-            await ensure_user(mention.user)
-        elif mention.type == "mention":
-            uname = text[mention.offset+1:mention.offset+mention.length]
-            row   = await one("SELECT user_id FROM users WHERE username=?", (uname,))
-            if row:
-                target_id = row["user_id"]
-
-    non_mention = [p for p in parts[1:] if not p.startswith("@")]
-    for p in non_mention:
-        if target_id is None:
+        await msg.answer("🚫 Yetkisiz!"); return
+    text = msg.text or ""
+    target_id, _, span = await resolve_target(msg, text)
+    amount = coin = None
+    for m in re.finditer(r"\S+", text):
+        if m.start() == 0 or (span and span[0] <= m.start() < span[1]):
+            continue
+        p = m.group()
+        if target_id is None and span is None:
             try:
-                target_id = int(p)
-                continue
+                target_id = int(p); continue
             except ValueError:
                 pass
         if amount is None:
             try:
-                amount = float(p.replace(",", "."))
-                continue
+                amount = float(p.replace(",", ".")); continue
             except ValueError:
                 pass
-        if coin is None:
-            nc = normalize_coin(p)
-            if nc in ("USDT_TRC20", "TRX", "ETH", "BTC"):
-                coin = nc
-
-    if not (target_id and amount and coin):
-        await msg.answer(
-            "❌ <b>Hatalı kullanım!</b>\n\n"
-            "Format: <code>/addbal @kullanici miktar coin</code>\n"
-            "Veya:   <code>/addbal TelegramID miktar coin</code>\n\n"
-            "Örnek:\n"
-            "<code>/addbal @ahmet 50 USDT</code>\n"
-            "<code>/addbal 123456789 0.5 ETH</code>"
-        )
+        if coin is None and p.upper() in COINS:
+            coin = normalize_coin(p)
+    if not (target_id and amount and amount > 0 and coin):
+        await msg.answer("❌ <b>Hatalı kullanım!</b>\n\n<code>/addbal @kullanici miktar coin</code>\n"
+                         "<code>/addbal TelegramID miktar coin</code>\n<i>Örnek: /addbal @ahmet 50 USDT</i>")
         return
+    await exe("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (target_id,))
+    await msg.answer(await _credit_by_admin(bot, msg.from_user.id, target_id, coin, amount))
 
-    if amount <= 0:
-        await msg.answer("❌ Miktar 0'dan büyük olmalı.")
-        return
+@admin_r.callback_query(F.data.startswith("adm_ban:"))
+async def adm_ban(call: CallbackQuery, bot: Bot) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    uid = int(call.data.split(":")[1])
+    await exe("UPDATE users SET is_banned=1 WHERE user_id=?", (uid,))
+    try: await bot.send_message(uid, "🚫 Hesabınız yasaklandı.")
+    except Exception: pass
+    await call.answer(f"🚫 {uid} yasaklandı", show_alert=True)
 
-    u = await one("SELECT user_id FROM users WHERE user_id=?", (target_id,))
-    if not u:
-        await exe("INSERT OR IGNORE INTO users(user_id) VALUES(?)", (target_id,))
-
-    new_bal = await add_balance(target_id, coin, amount)
-    await log_wallet_tx(target_id, "deposit", coin, amount, note=f"Admin yükledi ({msg.from_user.id})")
-
-    await msg.answer(
-        f"✅ <b>Bakiye Yüklendi!</b>\n\n"
-        f"👤 Kullanıcı: <code>{target_id}</code>\n"
-        f"💰 Yüklenen: <b>+{amount} {coin_display(coin)}</b>\n"
-        f"📊 Yeni bakiye: <b>{new_bal:.6f} {coin_display(coin)}</b>"
-    )
-
-    try:
-        await bot.send_message(
-            target_id,
-            f"📥 <b>Bakiyenize Yükleme Yapıldı!</b>\n\n"
-            f"💰 +{amount} <b>{coin_display(coin)}</b>\n"
-            f"📊 Yeni bakiye: <b>{new_bal:.6f} {coin_display(coin)}</b>\n\n"
-            f"/bakiye ile görüntüleyebilirsiniz."
-        )
-    except Exception:
-        pass
+@admin_r.callback_query(F.data.startswith("adm_unban:"))
+async def adm_unban(call: CallbackQuery, bot: Bot) -> None:
+    if not is_admin(call.from_user.id): await call.answer("🚫", show_alert=True); return
+    uid = int(call.data.split(":")[1])
+    await exe("UPDATE users SET is_banned=0 WHERE user_id=?", (uid,))
+    try: await bot.send_message(uid, "✅ Yasağınız kaldırıldı.")
+    except Exception: pass
+    await call.answer(f"✅ {uid} yasak kaldırıldı", show_alert=True)
 
 # ═══════════════════════════════════════════════════════════
-#  MONİTÖR — Bakiye yükleme
+#  DEPOSIT MONİTÖRÜ + SWEEP
 # ═══════════════════════════════════════════════════════════
 
-# ═══════════════════════════════════════════════════════════
-#  SWEEP — Kullanıcı adreslerinden master'a otomatik transfer
-# ═══════════════════════════════════════════════════════════
-
-# TRX işlem ücreti için adreste bırakılacak minimum miktar
-TRX_FEE_RESERVE  = float(os.getenv("TRX_FEE_RESERVE",  "2.0"))   # 2 TRX gas için
-ETH_FEE_RESERVE  = float(os.getenv("ETH_FEE_RESERVE",  "0.002")) # 0.002 ETH gas için
-
-async def sweep_trx(addr: str, privkey: str, amount: float) -> Optional[str]:
-    """TRX bakiyesini master adrese gönder (gas rezervi bırak)"""
-    sweep_amount = amount - TRX_FEE_RESERVE
-    if sweep_amount <= 0.001:
-        return None
-    return await send_tron(addr, privkey, MASTER_TRX_ADDR, sweep_amount, "TRX")
-
-async def sweep_usdt(addr: str, privkey: str, amount: float) -> Optional[str]:
-    """USDT TRC20 bakiyesini master adrese gönder"""
-    if amount <= 0.01:
-        return None
-    # USDT göndermek için TRX gas gerekir, önce TRX bakiyesi kontrol et
-    trx_bal = await chain_bal_trx(addr)
-    if trx_bal < TRX_FEE_RESERVE:
-        # Gas için master'dan TRX gönder
-        log.info("🔋 %s için gas TRX gönderiliyor...", addr)
-        gas_tx = await send_tron(MASTER_TRX_ADDR, MASTER_TRX_KEY, addr, TRX_FEE_RESERVE, "TRX")
-        if gas_tx:
-            await asyncio.sleep(5)  # zincirin işlemesi için bekle
-        else:
-            log.warning("Gas TRX gönderilemedi: %s", addr)
-            return None
-    return await send_tron(addr, privkey, MASTER_TRX_ADDR, amount, "USDT_TRC20")
-
-async def sweep_eth(addr: str, privkey: str, amount: float) -> Optional[str]:
-    """ETH bakiyesini master adrese gönder (gas rezervi bırak)"""
-    sweep_amount = amount - ETH_FEE_RESERVE
-    if sweep_amount <= 0.0001:
-        return None
-    return await send_eth(privkey, MASTER_ETH_ADDR, sweep_amount)
+TRX_FEE_RESERVE = float(os.getenv("TRX_FEE_RESERVE", "2.0"))
+ETH_FEE_RESERVE = float(os.getenv("ETH_FEE_RESERVE", "0.002"))
+_sweeping: set = set()
 
 async def sweep_to_master(coin: str, addr: str, privkey: str, amount: float) -> Optional[str]:
-    """Coin türüne göre uygun sweep fonksiyonunu çağır"""
     c = normalize_coin(coin)
     try:
         if c == "TRX":
-            return await sweep_trx(addr, privkey, amount)
+            amt = amount - TRX_FEE_RESERVE
+            return await send_tron(addr, privkey, MASTER_TRX_ADDR, amt, "TRX") if amt > 0.001 else None
         if c == "USDT_TRC20":
-            return await sweep_usdt(addr, privkey, amount)
+            if amount <= 0.01: return None
+            if await chain_bal_trx(addr) < TRX_FEE_RESERVE:
+                log.info("Gas TRX gönderiliyor: %s", addr)
+                if not await send_tron(MASTER_TRX_ADDR, MASTER_TRX_KEY, addr, TRX_FEE_RESERVE, "TRX"):
+                    return None
+                await asyncio.sleep(5)
+            return await send_tron(addr, privkey, MASTER_TRX_ADDR, amount, "USDT_TRC20")
         if c == "ETH":
-            return await sweep_eth(addr, privkey, amount)
+            amt = amount - ETH_FEE_RESERVE
+            return await send_eth(privkey, MASTER_ETH_ADDR, amt) if amt > 0.0001 else None
     except Exception as e:
         log.error("Sweep hatası %s %s: %s", coin, addr, e)
     return None
 
+async def _do_sweep(bot: Bot, coin: str, addr: str, privkey: str, amount: float, dep_id: int) -> None:
+    try:
+        await asyncio.sleep(10)
+        tx = await sweep_to_master(coin, addr, privkey, amount)
+        if tx:
+            c = normalize_coin(coin)
+            left = {"TRX": TRX_FEE_RESERVE, "ETH": ETH_FEE_RESERVE}.get(c, 0.0)
+            await exe("UPDATE deposit_addr SET pending_bal=? WHERE id=?", (left, dep_id))
+            await exe("INSERT INTO wallet_tx(user_id,type,coin,amount,tx_hash,note) VALUES(?,?,?,?,?,?)",
+                      (0, "sweep", c, amount, tx, f"dep_id:{dep_id} → master"))
+            master = MASTER_ETH_ADDR if c == "ETH" else MASTER_TRX_ADDR
+            for aid in ADMIN_IDS:
+                try:
+                    await bot.send_message(aid, f"🔄 <b>Sweep Tamamlandı</b>\n💰 {num(amount)} {coin_display(coin)}\n"
+                                           f"📬 Master: <code>{master}</code>\n🔗 TX: <code>{tx}</code>")
+                except Exception: pass
+        else:
+            log.warning("Sweep başarısız: %s %s (miktar küçük veya gas yetersiz)", coin, addr)
+    finally:
+        _sweeping.discard(dep_id)
+
 async def deposit_monitor(bot: Bot) -> None:
-    log.info("💰 Deposit monitörü başlatıldı")
+    log.info("Deposit monitörü başlatıldı")
     while True:
         try:
-            addrs = await many(
-                "SELECT * FROM deposit_addr WHERE status='waiting' ORDER BY created_at DESC"
-            )
-            for a in addrs:
+            for a in await many("SELECT * FROM deposit_addr WHERE status='waiting' ORDER BY created_at DESC"):
+                if a["id"] in _sweeping:
+                    continue
                 try:
                     bal = await chain_balance(a["coin"], a["address"])
-                    if bal > float(a["received"]) + 0.000001:
-                        new_amount = bal - float(a["received"])
-                        await exe("UPDATE deposit_addr SET received=? WHERE id=?", (bal, a["id"]))
+                    new_amount = bal - float(a["pending_bal"] or 0)
+                    if new_amount > 0.000001:
+                        await exe("UPDATE deposit_addr SET received=received+?, pending_bal=? WHERE id=?",
+                                  (new_amount, bal, a["id"]))
                         total = await add_balance(a["user_id"], a["coin"], new_amount)
                         await log_wallet_tx(a["user_id"], "deposit", a["coin"], new_amount)
-                        log.info("💰 Deposit: user=%s +%s %s", a["user_id"], new_amount, a["coin"])
-
-                        # ── Kullanıcıya bildir ──
+                        log.info("Deposit: user=%s +%s %s", a["user_id"], new_amount, a["coin"])
                         try:
                             await bot.send_message(
                                 a["user_id"],
-                                f"📥 <b>Bakiye Yüklendi!</b>\n\n"
-                                f"💰 +{new_amount:.6f} {coin_display(a['coin'])}\n"
-                                f"📊 Toplam bakiye: <b>{total:.6f} {coin_display(a['coin'])}</b>\n\n"
-                                f"/bakiye ile görüntüleyebilirsiniz."
-                            )
+                                f"📥 <b>Bakiye Yüklendi!</b>\n\n💰 +{num(new_amount)} {coin_display(a['coin'])}\n"
+                                f"📊 Toplam bakiye: <b>{num(total)} {coin_display(a['coin'])}</b>",
+                                reply_markup=ikb([("💼 Cüzdan", "wallet")], home=True))
                         except Exception: pass
-
-                        # ── Master cüzdana sweep et ──
-                        asyncio.create_task(
-                            _do_sweep(bot, a["coin"], a["address"], a["privkey"], bal, a["id"])
-                        )
-
+                        _sweeping.add(a["id"])
+                        asyncio.create_task(_do_sweep(bot, a["coin"], a["address"], a["privkey"], bal, a["id"]))
                 except Exception as e:
                     log.warning("Deposit monitor hata: %s", e)
         except Exception as e:
             log.error("Deposit monitor kritik: %s", e)
         await asyncio.sleep(MONITOR_SEC)
-
-
-async def _do_sweep(bot: Bot, coin: str, addr: str, privkey: str, amount: float, dep_id: int) -> None:
-    """Arka planda sweep işlemi yap ve logla"""
-    await asyncio.sleep(10)  # zincir onayı için kısa bekle
-    log.info("🔄 Sweep başlıyor: %s %s → master", amount, coin)
-    tx = await sweep_to_master(coin, addr, privkey, amount)
-    if tx:
-        log.info("✅ Sweep OK: %s → master | TX: %s", coin, tx)
-        await exe(
-            "INSERT INTO wallet_tx(user_id,type,coin,amount,tx_hash,note) VALUES(?,?,?,?,?,?)",
-            (0, "sweep", normalize_coin(coin), amount, tx, f"dep_id:{dep_id} → master")
-        )
-        # Adminlere bilgi ver (opsiyonel, sessiz hata)
-        for aid in ADMIN_IDS:
-            try:
-                await bot.send_message(
-                    aid,
-                    f"🔄 <b>Sweep Tamamlandı</b>\n"
-                    f"💰 {amount:.6f} {coin_display(coin)}\n"
-                    f"📬 Master: <code>{'MASTER_TRX_ADDR' if normalize_coin(coin) in ('TRX','USDT_TRC20') else 'MASTER_ETH_ADDR'}</code>\n"
-                    f"🔗 TX: <code>{tx}</code>"
-                )
-            except Exception:
-                pass
-    else:
-        log.warning("⚠️ Sweep başarısız: %s %s (miktar çok küçük veya gas yetersiz)", coin, addr)
 
 # ═══════════════════════════════════════════════════════════
 #  MAIN
@@ -1967,32 +1960,15 @@ async def _do_sweep(bot: Bot, coin: str, addr: str, privkey: str, amount: float,
 
 async def main() -> None:
     await db_init()
-    log.info("✅ DB hazır: %s", DB_PATH)
-
+    log.info("DB hazır: %s", DB_PATH)
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-    dp  = Dispatcher(storage=MemoryStorage())
+    dp = Dispatcher(storage=MemoryStorage())
     dp["bot"] = bot
-
     dp.include_router(admin_r)
     dp.include_router(user_r)
-
     asyncio.create_task(deposit_monitor(bot))
-
-    log.info("🤖 Escrow+Wallet Bot v5.0 | Admin: %s | Fee: %.1f%%", ADMIN_IDS, FEE_PERCENT)
+    log.info("%s Bot v6.0 | Admin: %s | Fee: %.1f%%", BRAND, ADMIN_IDS, FEE_PERCENT)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
-
 if __name__ == "__main__":
-    print("╔══════════════════════════════════════════╗")
-    print("║   Escrow + Wallet Bot v5.0               ║")
-    print("╠══════════════════════════════════════════╣")
-    print("║ ENV değişkenleri:                        ║")
-    print("║  BOT_TOKEN          — Telegram bot token ║")
-    print("║  ADMIN_IDS          — 123,456 formatında ║")
-    print("║  FEE_PERCENT        — varsayılan: 4.0    ║")
-    print("║  MASTER_TRX_ADDR / MASTER_TRX_KEY        ║")
-    print("║  MASTER_ETH_ADDR / MASTER_ETH_KEY        ║")
-    print("║  TRON_API_KEY (opsiyonel)                ║")
-    print("║  ADMIN_APPROVE_HOURS — varsayılan: 72    ║")
-    print("╚══════════════════════════════════════════╝")
     asyncio.run(main())
