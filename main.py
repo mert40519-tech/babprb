@@ -56,8 +56,8 @@ from aiogram.types import (
 # ═══════════════════════════════════════════════════════════
 #  YAPILANDIRMA  (mevcut ayarlar aynen korundu)
 # ═══════════════════════════════════════════════════════════
-BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9249507407:AAEda5ul09Na65mlQ7zZyiYc9_5zEcpUOfE")
-ADMIN_IDS     = [int(x) for x in os.getenv("ADMIN_IDS", "9195108334").split(",") if x.strip()]
+BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9111589077:AAFPBHTBtU0YMRMFuF6_gsKLQqk32UhY3vI")
+ADMIN_IDS     = [int(x) for x in os.getenv("ADMIN_IDS", "9115945151").split(",") if x.strip()]
 DB_PATH       = os.getenv("DB_PATH",        "escrow.db")
 FEE_PERCENT   = float(os.getenv("FEE_PERCENT",    "4.0"))
 PAYMENT_HOURS = int(os.getenv("PAYMENT_HOURS",    "0"))
@@ -73,7 +73,7 @@ MASTER_ETH_KEY  = os.getenv("MASTER_ETH_KEY",  "60a86f6f474b3f0743d4bfaa4591e9e5
 MASTER_BTC_ADDR = os.getenv("MASTER_BTC_ADDR", "")
 
 # ── Yeni ayarlar (hepsi admin panelinden de değiştirilebilir) ──
-BRAND             = "Mswap Ödeme Hizmeti"
+BRAND             = "Ahbap Wallet"
 GROUP_ID_ENV      = int(os.getenv("GROUP_ID", "0"))                 # /tic ve /tlist grubu (veya grupta /grupayarla)
 COMMUNITY_LINK    = os.getenv("COMMUNITY_LINK", "cezievi")                 # Topluluk butonu linki
 CONTACT_ADMIN     = os.getenv("CONTACT_ADMIN", "AhpabTRYDestek")       # "Adminle İletişime Geç" hedefi
