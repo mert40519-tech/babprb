@@ -73,7 +73,7 @@ MASTER_ETH_KEY  = os.getenv("MASTER_ETH_KEY",  "60a86f6f474b3f0743d4bfaa4591e9e5
 MASTER_BTC_ADDR = os.getenv("MASTER_BTC_ADDR", "")
 
 # ── Yeni ayarlar (hepsi admin panelinden de değiştirilebilir) ──
-BRAND             = "Ahbap Wallet"
+BRAND             = "Mswap Ödeme Hizmeti"
 GROUP_ID_ENV      = int(os.getenv("GROUP_ID", "0"))                 # /tic ve /tlist grubu (veya grupta /grupayarla)
 COMMUNITY_LINK    = os.getenv("COMMUNITY_LINK", "cezievi")                 # Topluluk butonu linki
 CONTACT_ADMIN     = os.getenv("CONTACT_ADMIN", "AhpabTRYDestek")       # "Adminle İletişime Geç" hedefi
