@@ -56,11 +56,11 @@ from aiogram.types import (
 # ═══════════════════════════════════════════════════════════
 #  YAPILANDIRMA  (mevcut ayarlar aynen korundu)
 # ═══════════════════════════════════════════════════════════
-BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9006653829:AAGgOZ4mMJ4ilvEK3B3LkhClN9DITteOQbs")
+BOT_TOKEN     = os.getenv("BOT_TOKEN",      "9111589077:AAFPBHTBtU0YMRMFuF6_gsKLQqk32UhY3vI")
 ADMIN_IDS     = [int(x) for x in os.getenv("ADMIN_IDS", "9115945151").split(",") if x.strip()]
 DB_PATH       = os.getenv("DB_PATH",        "escrow.db")
 FEE_PERCENT   = float(os.getenv("FEE_PERCENT",    "4.0"))
-PAYMENT_HOURS = int(os.getenv("PAYMENT_HOURS",    "24"))
+PAYMENT_HOURS = int(os.getenv("PAYMENT_HOURS",    "0"))
 MONITOR_SEC   = int(os.getenv("MONITOR_SEC",      "30"))
 TRON_API_KEY  = os.getenv("TRON_API_KEY",   "")
 
@@ -77,11 +77,11 @@ BRAND             = "Ahbap Wallet"
 GROUP_ID_ENV      = int(os.getenv("GROUP_ID", "0"))                 # /tic ve /tlist grubu (veya grupta /grupayarla)
 COMMUNITY_LINK    = os.getenv("COMMUNITY_LINK", "cezievi")                 # Topluluk butonu linki
 CONTACT_ADMIN     = os.getenv("CONTACT_ADMIN", "AhpabTRYDestek")       # "Adminle İletişime Geç" hedefi
-MIN_COLLATERAL_USD = float(os.getenv("MIN_COLLATERAL_USD", "1000"))
+MIN_COLLATERAL_USD = float(os.getenv("MIN_COLLATERAL_USD", "500"))
 SWAP_FEE_PERCENT  = float(os.getenv("SWAP_FEE_PERCENT", "0"))        # anında çevirim komisyonu (%), varsayılan 0
 SWAP_MIN_USDT     = float(os.getenv("SWAP_MIN_USDT", "1"))
-TEMINAT_CHANNEL_ENV = int(os.getenv("TEMINAT_CHANNEL_ID", "0"))     # teminat duyuru kanalı
-BACKUP_GROUP_ENV  = int(os.getenv("BACKUP_GROUP_ID", "0"))          # Railway'de DB silinse bile yedek grubunu bilmesi için
+TEMINAT_CHANNEL_ENV = int(os.getenv("TEMINAT_CHANNEL_ID", "-1005915380517"))     # teminat duyuru kanalı
+BACKUP_GROUP_ENV  = int(os.getenv("BACKUP_GROUP_ID", "-1005821422500"))          # Railway'de DB silinse bile yedek grubunu bilmesi için
 BACKUP_EVERY_SEC  = int(os.getenv("BACKUP_EVERY_SEC", "300"))       # 5 dk
 # ═══════════════════════════════════════════════════════════
 
